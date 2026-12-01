@@ -486,17 +486,16 @@ fn an_idle_scoped_abort_stops_a_parked_backgrounded_cell() {
     );
 
     // The ignored interrupt retired the kernel, and the forced-stop
-    // completion published as the cell's terminal notice (the inbox
-    // arrival row; the status rides the inbox message the notice points
-    // at).
+    // completion published as the cell's terminal notice (delivered inline
+    // under default `auto` routing as `<harness_notice kind="cell_completed">`).
     let noticed = Instant::now() + Duration::from_secs(20);
     loop {
         client.drain_events(Duration::from_millis(400));
         let rows = event_rows(&client.events);
-        if rows
-            .iter()
-            .any(|(_, text)| text.contains("new message (cell-done)"))
-        {
+        if rows.iter().any(|(_, text)| {
+            text.contains("<harness_notice kind=\"cell_completed\"")
+                && text.contains("status=\"aborted\"")
+        }) {
             break;
         }
         assert!(
@@ -642,8 +641,12 @@ fn a_late_unscoped_abort_stops_a_parked_backgrounded_cell() {
             &json!({ "type": "get_queue", "activeSessionId": session_id }),
         );
         let parked_notice = queue["data"]["steering"].as_array().is_some_and(|rows| {
-            rows.iter()
-                .any(|row| row.as_str().is_some_and(|text| text.contains("cell-done")))
+            rows.iter().any(|row| {
+                row.as_str().is_some_and(|text| {
+                    text.contains("<harness_notice kind=\"cell_completed\"")
+                        && text.contains("status=\"aborted\"")
+                })
+            })
         });
         if parked_notice {
             break;
@@ -668,9 +671,10 @@ fn a_late_unscoped_abort_stops_a_parked_backgrounded_cell() {
     loop {
         client.drain_events(Duration::from_millis(400));
         let rows = event_rows(&client.events);
-        let noticed = rows
-            .iter()
-            .any(|(_, text)| text.contains("new message (cell-done)"));
+        let noticed = rows.iter().any(|(_, text)| {
+            text.contains("<harness_notice kind=\"cell_completed\"")
+                && text.contains("status=\"aborted\"")
+        });
         let fresh = rows
             .iter()
             .any(|(role, text)| role == "toolResult" && text.contains("fresh cell ok"));

@@ -690,9 +690,9 @@ impl Worker {
                 // The kernel-notice wake seam (TS `_promptInjectedMessage`
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
-                // With the agent inbox enabled (default), the notice's message
-                // lands in the session's durable inbox and ONE short steering
-                // notice wakes instead of the full row.
+                // Under frequency-based `auto` routing, low-volume notices
+                // deliver inline directly while bursts or large swarms route
+                // into the durable pull-mode inbox.
                 let notice_engine = std::sync::Arc::downgrade(concrete);
                 let notice_core = Arc::clone(&core);
                 let notice_notify = Arc::clone(&work_notify);
@@ -731,7 +731,9 @@ impl Worker {
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
                     let closed = || engine.session_is_closed();
-                    if crate::agent_inbox::inbox_enabled(&engine.cwd(), &notice_agent_dir) {
+                    let (route, routing_cfg) =
+                        crate::agent_inbox::route_notice(&engine, &notice_agent_dir);
+                    if route == pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
                         if let (Some(inbox), Some(fields)) = (
                             engine.inbox(),
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
@@ -753,8 +755,33 @@ impl Worker {
                             // The store moved on between the capture and
                             // the identity-checked push (a replacement
                             // retired it): the notice must never vanish —
-                            // steer the full row like the inbox-off lane.
+                            // steer the full row like the inline lane.
                         }
+                    }
+                    // Inline route: when inbox routing is enabled, short notices
+                    // deliver verbatim and very long notices truncate cleanly to
+                    // head + tail + saved file path / handle hint. When the kill
+                    // switch (`agentInbox.enabled: false`) is off, deliver verbatim.
+                    if routing_cfg.enabled {
+                        let spill_dir = engine.inline_notice_spill_dir();
+                        let lookup_hint = if notice.row.custom_type
+                            == pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+                        {
+                            crate::agent_inbox::bash_lookup_hint(notice.row.details.as_ref())
+                        } else {
+                            None
+                        };
+                        let prefix = pa_types::inbox_notice::inbox_class_for_custom_type(
+                            &notice.row.custom_type,
+                        )
+                        .unwrap_or("notice");
+                        pa_core::session_engine::inbox::truncate_custom_message_for_inline(
+                            &mut notice.row,
+                            routing_cfg.inline_max_chars,
+                            spill_dir.as_deref(),
+                            prefix,
+                            lookup_hint.as_deref(),
+                        );
                     }
                     admit_kernel_notice(
                         &notice_recovery,

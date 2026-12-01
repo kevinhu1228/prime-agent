@@ -160,8 +160,24 @@ impl AgentSessionEngine {
     }
 }
 
+impl AgentSessionEngine {
+    /// Current count of active (unsettled) child subagents for this session.
+    pub(crate) fn active_agent_count(&self) -> usize {
+        self.children
+            .as_ref()
+            .map_or(0, |children| children.active_child_count())
+    }
+
+    /// Session artifact directory where overflow files for long inline notices
+    /// are saved (beside `inbox.jsonl`).
+    pub(crate) fn inline_notice_spill_dir(&self) -> Option<std::path::PathBuf> {
+        self.inbox()
+            .and_then(|inbox| inbox.journal_dir().map(Path::to_path_buf))
+    }
+}
+
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct notice-row steering.
+/// direct inline notice-row steering.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
@@ -170,6 +186,58 @@ pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
 pub(crate) fn reminder_interval_ms(cwd: &Path, agent_dir: &Path) -> u64 {
     pa_core::settings::SettingsManager::create(cwd, agent_dir)
         .get_agent_inbox_reminder_interval_ms()
+}
+
+/// Resolve the frequency-based inbox routing configuration from settings.
+pub(crate) fn routing_config(
+    cwd: &Path,
+    agent_dir: &Path,
+) -> pa_core::session_engine::inbox::InboxRoutingConfig {
+    let settings = pa_core::settings::SettingsManager::create(cwd, agent_dir);
+    pa_core::session_engine::inbox::InboxRoutingConfig {
+        enabled: settings.get_agent_inbox_enabled(),
+        mode: settings.get_agent_inbox_mode(),
+        swarm_agent_threshold: settings.get_agent_inbox_swarm_agent_threshold(),
+        burst_threshold: settings.get_agent_inbox_burst_threshold(),
+        burst_window_ms: settings.get_agent_inbox_burst_window_ms(),
+        inline_max_chars: settings.get_agent_inbox_inline_max_chars(),
+    }
+}
+
+/// Decide inline vs pull-mode routing for one incoming notice on `engine`.
+pub(crate) fn route_notice(
+    engine: &AgentSessionEngine,
+    agent_dir: &Path,
+) -> (
+    pa_core::session_engine::inbox::InboxDeliveryRoute,
+    pa_core::session_engine::inbox::InboxRoutingConfig,
+) {
+    let config = routing_config(&engine.cwd(), agent_dir);
+    let active_agents = engine.active_agent_count();
+    let pending = engine.inbox().map_or(0, |inbox| inbox.count().0);
+    let now_ms = pa_core::autonomous::now_millis();
+    let route = engine
+        .inbox_router
+        .decide(now_ms, active_agents, pending, &config);
+    (route, config)
+}
+
+/// Build an inline lookup hint for a bash completion row (handle pid and/or
+/// persistent output file path).
+pub(crate) fn bash_lookup_hint(details: Option<&serde_json::Value>) -> Option<String> {
+    let details = details?;
+    let mut parts = Vec::new();
+    if let Some(pid) = details.get("pid").and_then(serde_json::Value::as_u64) {
+        parts.push(format!("inspect handle via handle.output() (pid:{pid})"));
+    }
+    if let Some(path) = details
+        .get("outputPath")
+        .and_then(serde_json::Value::as_str)
+        .filter(|p| !p.is_empty())
+    {
+        parts.push(format!("shell output log at {path}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// The periodic unread reminder: while the session's inbox stays

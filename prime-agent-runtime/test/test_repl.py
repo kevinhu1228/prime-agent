@@ -1305,6 +1305,7 @@ class ReplTest(unittest.TestCase):
                 "command": "sleep 0.05; printf detached",
                 "exitCode": 0,
                 "outputTail": "detached",
+                "output": "detached",
             },
         )
         reply_ok(self.repl, request)
@@ -1319,9 +1320,11 @@ class ReplTest(unittest.TestCase):
             [
                 "import rlm",
                 "rlm._set_completion_notices_wired(True)",
+                "rlm._set_yield_override_seconds(0.3)",
                 "from rlm import bash",
-                "handle = bash('sleep 1.5; printf degraded')",
+                "handle = bash('sleep 1.0; printf degraded')",
                 "await handle",
+                "rlm._set_yield_override_seconds(None)",
                 "handle.pid",
             ]
         )
@@ -1333,9 +1336,10 @@ class ReplTest(unittest.TestCase):
             {
                 "type": "bash.completed",
                 "pid": pid,
-                "command": "sleep 1.5; printf degraded",
+                "command": "sleep 1.0; printf degraded",
                 "exitCode": 0,
                 "outputTail": "degraded",
+                "output": "degraded",
             },
         )
         reply_ok(self.repl, request)
@@ -1355,9 +1359,11 @@ class ReplTest(unittest.TestCase):
             [
                 "import rlm",
                 "rlm._set_completion_notices_wired(True)",
+                "rlm._set_yield_override_seconds(0.3)",
                 "from rlm import bash",
-                "handle = bash('sleep 1.5; printf persisted', persistent=True)",
+                "handle = bash('sleep 1.0; printf persisted', persistent=True)",
                 "snapshot = await handle",
+                "rlm._set_yield_override_seconds(None)",
                 "(snapshot.running, snapshot.handle is handle, handle.pid)",
             ]
         )
@@ -1370,9 +1376,10 @@ class ReplTest(unittest.TestCase):
             {
                 "type": "bash.completed",
                 "pid": int(pid),
-                "command": "sleep 1.5; printf persisted",
+                "command": "sleep 1.0; printf persisted",
                 "exitCode": 0,
                 "outputTail": "persisted",
+                "output": "persisted",
             },
         )
         reply_ok(repl, request)
@@ -2295,7 +2302,7 @@ class ConcurrentCellTest(unittest.TestCase):
     def test_a_cells_degraded_await_writes_its_note_beside_a_newer_cell(self):
         # The note belongs to the calling cell, not the newest running one.
         events: list[dict] = []
-        self.repl.send({"type": "execute", "id": "slow", "code": "import rlm\nrlm._set_completion_notices_wired(True)\nh = rlm.bash('sleep 3')\nprint('started')\nawait h"})
+        self.repl.send({"type": "execute", "id": "slow", "code": "import rlm\nrlm._set_completion_notices_wired(True)\nrlm._set_yield_override_seconds(1.0)\nh = rlm.bash('sleep 3')\nprint('started')\nawait h\nrlm._set_yield_override_seconds(None)"})
         self.until_started("slow", events)
         self.repl.send({"type": "execute", "id": "next", "code": "import asyncio\nawait asyncio.sleep(2)"})
         self.until_both_done(events)

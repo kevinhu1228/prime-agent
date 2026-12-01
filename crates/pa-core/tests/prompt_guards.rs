@@ -682,3 +682,36 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
     );
 }
+
+#[test]
+fn system_prompt_aligns_dynamic_bash_wait_and_avoids_hallucination_bracket_tags() {
+    let skills = sorted_bundled_skills();
+    let settings = default_settings();
+    let resources = LoadedResources::default();
+    let options = session_options(&settings, &resources, &skills);
+    let prompt = pa_core::prompts::build_system_prompt(&options);
+    assert!(
+        prompt.contains("waits up to 30 seconds"),
+        "system prompt must advertise the 30s quiet bash wait contract"
+    );
+    assert!(
+        !prompt.contains("waits at most 1 second"),
+        "stale 1-second bash wait wording must be removed"
+    );
+    assert!(
+        !prompt.contains("[bash-done]"),
+        "bracket-tag [bash-done] wording invites model self-continuation"
+    );
+    assert!(
+        !prompt.contains("[cell-done]"),
+        "bracket-tag [cell-done] wording invites model self-continuation"
+    );
+    assert!(
+        !prompt.contains("[<kind>"),
+        "fake-user bracket header template must be removed from core layer"
+    );
+    assert!(
+        prompt.contains("<harness_notice"),
+        "core layer must describe closed <harness_notice> tags"
+    );
+}

@@ -124,8 +124,13 @@ impl QueueHooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         let engine = seam.engine.upgrade()?;
-        if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &seam.agent_dir) {
-            return None;
+        let (route, routing_cfg) = crate::agent_inbox::route_notice(&engine, &seam.agent_dir);
+        if route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
+            return Some(RoutedFire::Inline {
+                truncate: routing_cfg.enabled,
+                inline_max_chars: routing_cfg.inline_max_chars,
+                spill_dir: engine.inline_notice_spill_dir(),
+            });
         }
         let inbox = engine.inbox()?;
         let closed_engine = Arc::clone(&engine);
@@ -207,6 +212,12 @@ enum RoutedFire {
     Ran,
     /// The session or the live job no longer takes the fire.
     Skipped,
+    /// Frequency-based routing chose direct inline delivery for this fire.
+    Inline {
+        truncate: bool,
+        inline_max_chars: usize,
+        spill_dir: Option<std::path::PathBuf>,
+    },
 }
 
 impl AgentCronSchedulerHooks for QueueHooks {
@@ -227,11 +238,22 @@ impl AgentCronSchedulerHooks for QueueHooks {
         // instruction is durable at admission, so the fire counts as ran.
         // The direct queue below serves a disabled inbox, an engine
         // without a store, and plain (non-heartbeat) cron jobs.
+        let mut inline_truncation: Option<(usize, Option<std::path::PathBuf>)> = None;
         if is_heartbeat_cron_job(job) {
             match self.route_heartbeat_fire(job) {
                 Some(RoutedFire::Ran) => return Ok(None),
                 Some(RoutedFire::Skipped) => return Ok(Some("skipped")),
-                None => {}
+                Some(RoutedFire::Inline {
+                    truncate: true,
+                    inline_max_chars,
+                    spill_dir,
+                }) => {
+                    inline_truncation = Some((inline_max_chars, spill_dir));
+                }
+                Some(RoutedFire::Inline {
+                    truncate: false, ..
+                })
+                | None => {}
             }
         }
         let (done_tx, done_rx) = oneshot::channel();
@@ -267,10 +289,19 @@ impl AgentCronSchedulerHooks for QueueHooks {
             // A heartbeat fire delivers through `promptHeartbeat`: the turn IS
             // the injected `heartbeat_prompt` custom row, a plain cron job a regular prompt.
             let (message, preview, custom_message) = if heartbeat {
-                let row = pa_core::session_engine::messages::create_heartbeat_prompt_message(
+                let mut row = pa_core::session_engine::messages::create_heartbeat_prompt_message(
                     job,
                     crate::util::now_ms(),
                 );
+                if let Some((inline_max_chars, spill_dir)) = inline_truncation.as_ref() {
+                    pa_core::session_engine::inbox::truncate_custom_message_for_inline(
+                        &mut row,
+                        *inline_max_chars,
+                        spill_dir.as_deref(),
+                        "heartbeat",
+                        None,
+                    );
+                }
                 let content = row.content.text();
                 // The parked row reads `Heartbeat prompt: <content>`, while the
                 // active-action label keeps the raw content.

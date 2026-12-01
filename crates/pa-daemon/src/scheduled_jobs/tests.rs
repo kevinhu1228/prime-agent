@@ -498,6 +498,14 @@ async fn a_seam_set_heartbeat_fire_routes_into_the_inbox() {
         &serde_json::json!({ "responses": ["ack"] }),
         0,
     );
+    let agent_dir = engine_dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    // Explicitly test pull-mode inbox routing.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .unwrap();
     let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::open(Some(
         engine_dir.path(),
     )));
@@ -656,10 +664,18 @@ async fn a_dropped_queued_fire_withdraws_its_inbox_message_and_wake_row() {
         Arc::new(crate::worker::EventPump::new()),
         Arc::new(std::sync::Mutex::new(None)),
     ));
+    let agent_dir = engine_dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    // Explicitly test pull-mode inbox routing and withdrawal.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .unwrap();
     scheduled.set_inbox_seam(
         std::sync::Arc::downgrade(&engine),
         pa_core::session_engine::inbox::InboxArrivals::default(),
-        engine_dir.path().join("agent"),
+        agent_dir,
     );
     // The fire routes into the inbox: the durable heartbeat message and
     // its coalesced wake row (the busy window parks the row).

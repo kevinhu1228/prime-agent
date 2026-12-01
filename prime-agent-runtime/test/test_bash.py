@@ -1513,7 +1513,8 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"pid={handle.pid} ", text)
         self.assertIn(f"after {returned.duration:g}s at ", text)
         self.assertIn("do not await it again this turn", text)
-        self.assertIn("collect the final result on the completion notice", text)
+        self.assertIn("wait for the harness completion notice", text)
+        self.assertNotIn("[bash-done]", text)
         self.assertIn(returned.result_time.strftime("%Y-%m-%dT%H:%M:%SZ"), text)
         self.assertNotIn("await .handle", text)
         # The prompt's collect idiom: re-awaiting the live handle returns the
@@ -1598,8 +1599,52 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(snapshot.directive(), note_text)
         self.assertEqual(note_text.count("still running after"), 5)
         self.assertEqual(note_text.count("do not await it again this turn"), 5)
-        self.assertEqual(note_text.count("on the completion notice"), 5)
+        self.assertEqual(note_text.count("wait for the harness completion notice"), 5)
+        self.assertNotIn("[bash-done]", note_text)
         self.assertIn(f"(pid {handle.pid}, snapshot at ", note_text)
+
+    async def test_dynamic_yield_window_scales_with_concurrency_and_respects_override(self):
+        # Quiet / low concurrency defaults to 30s; tightens progressively as
+        # concurrent background jobs or active subagents increase.
+        self.assertEqual(bash_module._YIELD_AFTER_SECONDS, 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(0), 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(2), 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(3), 10.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(5), 10.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(6), 4.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(11), 4.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(12), 2.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(15), 2.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(16), 1.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(32), 1.0)
+
+        # Explicit override takes precedence over concurrency scaling.
+        self.assertEqual(
+            bash_module._compute_yield_after_seconds(24, override_seconds=7.5),
+            7.5,
+        )
+        with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "2500"}):
+            self.assertAlmostEqual(bash_module._effective_yield_after_seconds(), 2.5)
+
+        # Live active subagents + other running bash handles drive the effective bound.
+        bash_module._set_active_subagent_count(0)
+        self.addCleanup(bash_module._set_active_subagent_count, 0)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
+
+        bash_module._set_active_subagent_count(4)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 10.0)
+
+        bash_module._set_active_subagent_count(16)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 1.0)
+
+        # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
+        # degrades at ~1s instead of waiting 30s.
+        self._wire_notices()
+        handle = bash("sleep 2.5")
+        self.addCleanup(lambda: handle.kill(grace=0.1))
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertLess(snapshot.duration, 2.2)
 
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:

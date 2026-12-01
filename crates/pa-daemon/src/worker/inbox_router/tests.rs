@@ -3,8 +3,8 @@ use serde_json::json;
 
 use super::notice_text;
 
-const SUMMARY_OF_TWO: &str = "[inbox 00:00-00:00 UTC] 2 new bash-done messages; total waiting: 2. \
-                              Read them with msgs = await rlm.inbox.read().";
+const SUMMARY_OF_TWO: &str = "<harness_notice kind=\"inbox\" time=\"00:00-00:00 UTC\">2 new bash-done messages; total waiting: 2. \
+                              Call `await rlm.inbox.read()` to drain waiting messages.";
 
 fn bash_done(id: &str, exit_code: i64, tail: &str) -> InboxMessage {
     InboxMessage {
@@ -30,7 +30,7 @@ fn two_items_inline_their_tails_and_three_summarize() {
     assert_eq!(
         notice_text(&two, 2).1,
         format!(
-            "{SUMMARY_OF_TWO}\n\n[bash-done 1 exit:1]\nc\nd\ne\nf\ng\n\n[bash-done 2 exit:0]\nok"
+            "{SUMMARY_OF_TWO}\n\n[bash-done 1 exit:1]\nc\nd\ne\nf\ng\n\n[bash-done 2 exit:0]\nok\n</harness_notice>"
         )
     );
     let three = [
@@ -40,7 +40,7 @@ fn two_items_inline_their_tails_and_three_summarize() {
     ];
     assert_eq!(
         notice_text(&three, 3).1,
-        "[inbox 00:00-00:00 UTC] 3 new bash-done messages; total waiting: 3. \
-         Read them with msgs = await rlm.inbox.read()."
+        "<harness_notice kind=\"inbox\" time=\"00:00-00:00 UTC\">3 new bash-done messages; total waiting: 3. \
+         Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
     );
 }

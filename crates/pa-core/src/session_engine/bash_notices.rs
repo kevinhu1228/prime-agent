@@ -33,14 +33,29 @@ pub struct KernelNotice {
 }
 
 impl KernelNotice {
-    /// The `[bash-done]` notice for one finished detached command.
+    /// The completion notice for one finished detached command.
     #[must_use]
     pub fn bash_completion(pid: u32, command: &str, exit_code: i64) -> Self {
+        Self::bash_completion_with_output(pid, command, exit_code, None, None)
+    }
+
+    /// The completion notice for one finished detached command, carrying
+    /// optional captured output and persistent-shell output path.
+    #[must_use]
+    pub fn bash_completion_with_output(
+        pid: u32,
+        command: &str,
+        exit_code: i64,
+        output: Option<&str>,
+        output_path: Option<&str>,
+    ) -> Self {
         Self {
-            row: messages::create_async_bash_completion_message(
+            row: messages::create_async_bash_completion_message_with_output(
                 pid,
                 command,
                 exit_code,
+                output,
+                output_path,
                 crate::autonomous::now_millis(),
             ),
             preview_label: ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
@@ -169,7 +184,15 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
         .get("exitCode")
         .and_then(Value::as_i64)
         .ok_or_else(|| anyhow::anyhow!("bash.completed exitCode must be an integer"))?;
-    let mut notice = KernelNotice::bash_completion(consumed.pid, &consumed.command, exit_code);
+    let output = data.get("output").and_then(Value::as_str);
+    let output_path = data.get("outputPath").and_then(Value::as_str);
+    let mut notice = KernelNotice::bash_completion_with_output(
+        consumed.pid,
+        &consumed.command,
+        exit_code,
+        output,
+        output_path,
+    );
     if let (Some(details), Some(tail)) = (
         notice.row.details.as_mut(),
         data.get("outputTail").and_then(Value::as_str),
@@ -415,7 +438,7 @@ mod tests {
                 .row
                 .content
                 .text()
-                .starts_with("[cell-done id:cell-7 status:ok"),
+                .starts_with("<harness_notice kind=\"cell_completed\" id=\"cell-7\" status=\"ok\""),
             "the blocks keep a readable text preview: {}",
             notice.row.content.text()
         );
@@ -638,7 +661,9 @@ mod tests {
                 .payload
                 .get("content")
                 .and_then(Value::as_str)
-                .is_some_and(|text| text.contains("[bash-done pid:4321 exit:7]")),
+                .is_some_and(
+                    |text| text.contains("kind=\"bash_completed\" pid=\"4321\" exit_code=\"7\"")
+                ),
             "the row carries the notice header: {}",
             custom.payload
         );

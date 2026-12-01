@@ -62,12 +62,21 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
 }
 
 # Bounded awaits: in sessions whose host registers the bash.completed handler,
-# an await still running after _YIELD_AFTER_SECONDS degrades to returning the
-# live handle instead of blocking (the [bash-done] notice collects it). The
-# kernel bootstrap flips the flag from the host-handler registry — one source
-# of truth; the window stays here, never on the Rust side.
+# an await still running after the dynamic yield window degrades to returning a
+# BashSnapshot instead of blocking while the command keeps running. The default
+# quiet window is 30 seconds (covering 82%+ of commands in a single turn with no
+# yield turn) and tightens progressively under active concurrent background jobs
+# or subagents down to 1-10 seconds. Explicit config overrides (`bashAwaitTimeoutMs`
+# via PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS) always take precedence.
 _completion_notices_wired = False
-_YIELD_AFTER_SECONDS = 1.0
+_DEFAULT_YIELD_AFTER_SECONDS = 30.0
+_YIELD_AFTER_SECONDS = _DEFAULT_YIELD_AFTER_SECONDS
+_BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
+_BASH_AWAIT_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_S"
+_COMPLETION_NOTICE_OUTPUT_WIRE_CAP = 128 * 1024
+_yield_override_seconds: float | None = None
+_active_subagent_count = 0
+_active_subagent_lock = threading.Lock()
 
 
 def _set_completion_notices_wired(wired: bool) -> None:
@@ -81,12 +90,121 @@ def _set_completion_notices_wired(wired: bool) -> None:
     _completion_notices_wired = wired
 
 
+def _set_yield_override_seconds(seconds: float | None) -> None:
+    """Set or clear an explicit override for the bounded bash await window."""
+    global _yield_override_seconds
+    if seconds is None:
+        _yield_override_seconds = None
+        return
+    if seconds <= 0:
+        raise ValueError("yield override seconds must be positive")
+    _yield_override_seconds = float(seconds)
+
+
+def _set_active_subagent_count(count: int) -> None:
+    """Record the latest known count of active child subagents."""
+    global _active_subagent_count
+    with _active_subagent_lock:
+        _active_subagent_count = max(0, int(count))
+
+
+def _adjust_active_subagent_count(delta: int) -> None:
+    """Adjust the tracked active subagent count by `delta` (clamped at 0)."""
+    global _active_subagent_count
+    with _active_subagent_lock:
+        _active_subagent_count = max(0, _active_subagent_count + int(delta))
+
+
+def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
+    """Count active concurrent work (other running bash handles + active subagents)."""
+    with _live_lock:
+        other_running_bash = sum(
+            1 for handle in _live_handles if handle is not exclude and handle._result is None
+        )
+    with _active_subagent_lock:
+        subagents = _active_subagent_count
+    return other_running_bash + subagents
+
+
+def _configured_yield_override_seconds() -> float | None:
+    """Return an explicit positive timeout override from code or environment."""
+    if _yield_override_seconds is not None and _yield_override_seconds > 0:
+        return _yield_override_seconds
+    raw_ms = os.environ.get(_BASH_AWAIT_TIMEOUT_MS_ENV, "").strip()
+    if raw_ms:
+        try:
+            ms = float(raw_ms)
+            if ms > 0:
+                return ms / 1000.0
+        except ValueError:
+            pass
+    raw_s = os.environ.get(_BASH_AWAIT_TIMEOUT_S_ENV, "").strip()
+    if raw_s:
+        try:
+            secs = float(raw_s)
+            if secs > 0:
+                return secs
+        except ValueError:
+            pass
+    return None
+
+
+def _compute_yield_after_seconds(
+    active_concurrency: int,
+    *,
+    base_seconds: float | None = None,
+    override_seconds: float | None = None,
+) -> float:
+    """Scale the bounded `await bash()` window by active concurrency.
+
+    - Explicit override (`bashAwaitTimeoutMs` / env): returned verbatim.
+    - Quiet / low concurrency (`<= 2` active jobs/subagents): `base` (30.0s).
+    - Moderate concurrency (`3..5`): `min(base, 10.0)` seconds.
+    - Elevated concurrency (`6..11`): `min(base, 4.0)` seconds.
+    - Heavy concurrency (`12..15`): `min(base, 2.0)` seconds.
+    - Large burst / swarm (`>= 16`): `min(base, 1.0)` seconds.
+    """
+    if override_seconds is not None and override_seconds > 0:
+        return float(override_seconds)
+    base = float(_YIELD_AFTER_SECONDS if base_seconds is None else base_seconds)
+    conc = max(0, int(active_concurrency))
+    if conc <= 2:
+        return base
+    if conc <= 5:
+        return min(base, 10.0)
+    if conc <= 11:
+        return min(base, 4.0)
+    if conc <= 15:
+        return min(base, 2.0)
+    return min(base, 1.0)
+
+
+def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) -> float:
+    """Resolve the active bounded-await timeout for this `await bash()` call."""
+    return _compute_yield_after_seconds(
+        _active_background_concurrency(exclude=exclude),
+        base_seconds=_YIELD_AFTER_SECONDS,
+        override_seconds=_configured_yield_override_seconds(),
+    )
+
+
+def _wire_completion_output(output: str) -> str | None:
+    """Bound completion notice output carried over the kernel host-request pipe."""
+    if not output:
+        return None
+    if len(output) <= _COMPLETION_NOTICE_OUTPUT_WIRE_CAP:
+        return output
+    half = _COMPLETION_NOTICE_OUTPUT_WIRE_CAP // 2
+    omitted = len(output) - (2 * half)
+    return f"{output[:half]}\n\n... [{omitted} chars omitted on wire; inspect handle.output()] ...\n\n{output[-half:]}"
+
+
 # The machine-facing directive every degraded await carries: the command is
 # backgrounded, so this turn's work on it is done. Shared by the stderr note
 # and the snapshot repr so both tell the same story.
 _DEGRADE_DIRECTIVE = (
-    "The command runs in the background: do not await it again this turn; "
-    "end the turn and collect the final result on the completion notice."
+    "The command continues running in the background: do not await it again this turn; "
+    "end the turn and wait for the harness completion notice."
 )
 
 
@@ -882,15 +1000,17 @@ class BashHandle:
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
-            reply = await repl.host_request(
-                {
-                    "type": "bash.completed",
-                    "pid": self._pid,
-                    "command": command,
-                    "exitCode": result.exit_code,
-                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-                }
-            )
+            payload: dict[str, Any] = {
+                "type": "bash.completed",
+                "pid": self._pid,
+                "command": command,
+                "exitCode": result.exit_code,
+                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+            }
+            wire_output = _wire_completion_output(result.output)
+            if wire_output is not None:
+                payload["output"] = wire_output
+            reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 # Notice accepted by the host; later reads must ask it to withdraw.
                 self._arm_consumed_notice(command)
@@ -1116,7 +1236,7 @@ class BashHandle:
         except RuntimeError:
             current_task = None
         creating_cell_waited = _creating_cell_waits_for(self._creating_cell_task, current_task)
-        bound = _YIELD_AFTER_SECONDS if _completion_notices_wired else None
+        bound = _effective_yield_after_seconds(exclude=self) if _completion_notices_wired else None
         owned = not self._released
         wait = self._wait_owned() if owned else self._wait()
         self._released = True
@@ -1352,15 +1472,17 @@ class PersistentBashHandle(BashHandle):
             if self._awaited_by_creating_cell or not repl.is_active() or not self._claim_notice():
                 return
             command = _capped(self.command)
-            reply = await repl.host_request(
-                {
-                    "type": "bash.completed",
-                    "pid": self._pid,
-                    "command": command,
-                    "exitCode": result.exit_code,
-                    "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
-                }
-            )
+            payload: dict[str, Any] = {
+                "type": "bash.completed",
+                "pid": self._pid,
+                "command": command,
+                "exitCode": result.exit_code,
+                "outputTail": result.output[-_COMPLETION_NOTICE_TAIL_CAP:],
+            }
+            wire_output = _wire_completion_output(result.output)
+            if wire_output is not None:
+                payload["output"] = wire_output
+            reply = await repl.host_request(payload)
             if isinstance(reply, dict) and reply.get("status") == "ok":
                 self._arm_consumed_notice(command)
         except (OSError, RuntimeError):
@@ -1380,11 +1502,13 @@ def bash(
 
     `await bash(cmd)` is a one-shot: cancelling the await (e.g. an interrupt)
     kills the command's process group. In sessions whose host wires completion
-    notices (the kernel bootstrap turns the bound on), an await that is still
-    running after 1 second instead DEGRADES: it returns a BashSnapshot
-    (r.running True, r.output the output so far, r.handle the live handle)
-    while the command keeps running, and its completion notice arrives when
-    it finishes. In sessions without completion notices every await stays
+    notices (the kernel bootstrap turns the bound on), an await waits up to
+    30 seconds when concurrency is low (tightening dynamically to 1-10 seconds
+    under concurrent background jobs or subagents, or obeying an explicit
+    timeout override). If still running when the window expires, it DEGRADES to
+    a BashSnapshot (r.running True, r.output the output so far, r.handle the
+    live handle) while the command keeps running, and its completion notice
+    arrives when it finishes. In sessions without completion notices every await stays
     unbounded. `h = bash(cmd)` used as a background handle (any
     .pid/.running/.output()/.tail()/.poll()/.kill() access before the first
     await) survives cancellation; awaiting it only waits. Leak

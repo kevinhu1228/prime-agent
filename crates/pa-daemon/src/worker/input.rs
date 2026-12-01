@@ -195,7 +195,7 @@ impl Worker {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let custom_message = match parse_custom_message(payload.get("customMessage")) {
+        let mut custom_message = match parse_custom_message(payload.get("customMessage")) {
             Ok(custom_message) => custom_message,
             Err(error) => return response_failure(None, lane.as_str(), &error, None),
         };
@@ -227,13 +227,11 @@ impl Worker {
                 );
             }
         }
-        // The routed lifecycle class: a minted child-status row lands in
-        // the session's durable inbox (class `child-exited`/`child-failed`)
-        // and ONE coalesced wake row replaces the loud follow-up turn —
-        // the same routing the kernel notices and agent messages take. A
-        // disabled inbox, an engine without a store, or a closed session
-        // falls back to the direct lane row below.
-        if let Some(row) = custom_message.as_ref() {
+        // A validated daemon child-status row routes via the frequency-based
+        // inbox router: pull-mode inbox under bursts/swarms, or inline directly
+        // (with head+tail+spill truncation for very long bodies) when quiet.
+        let mut message_override: Option<String> = None;
+        if let Some(row) = custom_message.as_mut() {
             if self.route_child_status_notice(row, lane) {
                 let command = if lane == Lane::Steering {
                     "steer"
@@ -241,6 +239,26 @@ impl Worker {
                     "follow_up"
                 };
                 return response_success(None, command, Some(json!({ "queued": true })));
+            }
+            if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
+                if let Some(engine) = self.agent_engine.as_ref() {
+                    let cfg =
+                        crate::agent_inbox::routing_config(&engine.cwd(), &self.config.agent_dir);
+                    if cfg.enabled {
+                        let spill_dir = engine.inline_notice_spill_dir();
+                        if let Some(updated) =
+                            pa_core::session_engine::inbox::truncate_custom_row_value_for_inline(
+                                row,
+                                cfg.inline_max_chars,
+                                spill_dir.as_deref(),
+                                "child-status",
+                                None,
+                            )
+                        {
+                            message_override = Some(updated);
+                        }
+                    }
+                }
             }
         }
         let mut core = self.core.lock().unwrap();
@@ -255,7 +273,7 @@ impl Worker {
                 QueuePriority::Human
             },
             preview: None,
-            message: message.to_string(),
+            message: message_override.unwrap_or_else(|| message.to_string()),
             custom_message,
             agent_message: None,
             queue_key: None,
@@ -301,7 +319,8 @@ impl Worker {
         let Some(engine) = self.agent_engine.as_ref() else {
             return false;
         };
-        if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir) {
+        let (route, _) = crate::agent_inbox::route_notice(engine, &self.config.agent_dir);
+        if route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
             return false;
         }
         let Some(fields) = pa_core::session_engine::inbox::child_status_notice_fields(row) else {
@@ -410,34 +429,24 @@ impl Worker {
         } else {
             Lane::Steering
         };
-        // The agent-inbox route (default on): the delivered prompt lands
-        // in the session's durable inbox, and ONE short coalesced notice
-        // wakes on the delivery's lane instead of steering the full
-        // `[agent-message from ...]` row. `agentInbox.enabled: false`
-        // restores the direct row below.
-        let inbox_on = self.agent_engine.as_ref().is_some_and(|engine| {
-            crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir)
+        // Frequency-based routing: deliver inline when quiet / small family
+        // (< 16 active agents and low burst rate); switch to pull-mode inbox
+        // automatically under bursts or large swarms.
+        let route_decision = self.agent_engine.as_ref().map(|engine| {
+            let (route, cfg) = crate::agent_inbox::route_notice(engine, &self.config.agent_dir);
+            (std::sync::Arc::clone(engine), route, cfg)
         });
-        let inbox_route = self.agent_engine.as_ref().and_then(|engine| {
-            if !inbox_on {
+        let inbox_route = route_decision.as_ref().and_then(|(engine, route, _)| {
+            if *route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
                 return None;
             }
             engine
                 .inbox()
                 .map(|inbox| (std::sync::Arc::clone(engine), inbox))
         });
-        // A closing session with the inbox on takes no delivery: no lane
-        // row or wake would announce it, so the sender sees the refusal
-        // instead of a receipt for a message nothing delivers. The check
-        // follows the store lookup: the closing paths mark the session
-        // closed before they retire its store, so a store missing because
-        // of a close is always seen as closed here (never a raw row on a
-        // retiring session).
-        if inbox_on
-            && self
-                .agent_engine
-                .as_ref()
-                .is_some_and(|engine| engine.session_is_closed())
+        if route_decision
+            .as_ref()
+            .is_some_and(|(engine, _, cfg)| cfg.enabled && engine.session_is_closed())
         {
             return response_failure(
                 None,
@@ -541,11 +550,25 @@ impl Worker {
             // The queued turn carries the `agent_message` row so the transcript renders
             // the collapsed card, while the row's `content` IS the rendered prompt —
             // the model context stays byte-identical to the plain-prompt delivery.
+            let inline_prompt = if let Some((engine, _, cfg)) =
+                route_decision.as_ref().filter(|(_, _, cfg)| cfg.enabled)
+            {
+                let spill_dir = engine.inline_notice_spill_dir();
+                pa_core::session_engine::inbox::spill_and_format_inline_notice(
+                    &prompt,
+                    cfg.inline_max_chars,
+                    spill_dir.as_deref(),
+                    "agent-message",
+                    None,
+                )
+            } else {
+                prompt
+            };
             let custom_message =
                 pa_core::session_engine::agent_messaging::create_agent_session_message_row(
                     &pa_core::session_engine::agent_messaging::AgentSessionMessageRowPayload {
                         id: &id,
-                        prompt: &prompt,
+                        prompt: &inline_prompt,
                         message,
                         from: &sender,
                         from_relationship,
@@ -561,7 +584,7 @@ impl Worker {
                     "{}: {message}",
                     pa_core::session_engine::agent_messaging::AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL
                 )),
-                message: prompt,
+                message: inline_prompt,
                 custom_message: Some(custom_message),
                 // The agent-message marker: `agent_messages_clear` /
                 // `agent_messages_pause` remove exactly these items.

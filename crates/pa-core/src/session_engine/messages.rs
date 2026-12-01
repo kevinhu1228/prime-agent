@@ -209,9 +209,11 @@ pub fn create_heartbeat_prompt_message(
     }
 }
 
-/// The detached kernel bash completion notice: the `[bash-done pid:N exit:M]` header
-/// plus the JSON-encoded command. A later kernel read that reaches the model first
-/// withdraws it through its details (`bash.consumed`).
+/// The detached kernel bash completion notice wrapped in closed
+/// `<harness_notice kind="bash_completed" ...>...</harness_notice>` tags
+/// (avoiding bare bracket headers that invite model self-continuation).
+/// A later kernel read that reaches the model first withdraws it through
+/// its details (`bash.consumed`).
 #[must_use]
 pub fn create_async_bash_completion_message(
     pid: u32,
@@ -219,18 +221,42 @@ pub fn create_async_bash_completion_message(
     exit_code: i64,
     timestamp: u64,
 ) -> pa_types::session::CustomMessage {
-    // TS `JSON.stringify(details.command)`: the quoted, escaped command.
+    create_async_bash_completion_message_with_output(pid, command, exit_code, None, None, timestamp)
+}
+
+/// Detached kernel bash completion notice with optional captured output and
+/// optional output file path (for persistent shells).
+#[must_use]
+pub fn create_async_bash_completion_message_with_output(
+    pid: u32,
+    command: &str,
+    exit_code: i64,
+    output: Option<&str>,
+    output_path: Option<&str>,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
     let encoded_command = serde_json::to_string(command).unwrap_or_default();
-    let content = format!("[bash-done pid:{pid} exit:{exit_code}]\n\nCommand: {encoded_command}");
+    let trimmed_output = output.map(str::trim_end).filter(|s| !s.is_empty());
+    let content = match trimmed_output {
+        Some(out) => format!(
+            "<harness_notice kind=\"bash_completed\" pid=\"{pid}\" exit_code=\"{exit_code}\">\nCommand: {encoded_command}\n\n{out}\n</harness_notice>"
+        ),
+        None => format!(
+            "<harness_notice kind=\"bash_completed\" pid=\"{pid}\" exit_code=\"{exit_code}\">\nCommand: {encoded_command}\n</harness_notice>"
+        ),
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("pid".to_string(), serde_json::json!(pid));
+    details.insert("command".to_string(), serde_json::json!(command));
+    details.insert("exitCode".to_string(), serde_json::json!(exit_code));
+    if let Some(path) = output_path.filter(|p| !p.is_empty()) {
+        details.insert("outputPath".to_string(), serde_json::json!(path));
+    }
     pa_types::session::CustomMessage {
         custom_type: ASYNC_BASH_COMPLETION_CUSTOM_TYPE.to_string(),
         content: UserContent::Text(content),
         display: true,
-        details: Some(serde_json::json!({
-            "pid": pid,
-            "command": command,
-            "exitCode": exit_code,
-        })),
+        details: Some(serde_json::Value::Object(details)),
         timestamp,
         rest: serde_json::Map::default(),
     }
@@ -261,10 +287,12 @@ pub fn create_background_cell_completion_message(
     let header_id = sanitize_message_header_value(cell_id);
     let seconds = duration_ms / 1000;
     let tenths = (duration_ms % 1000) / 100;
-    let mut text =
-        format!("[cell-done id:{header_id} status:{status} duration:{seconds}.{tenths}s]");
     let output = output.trim_end();
-    if !output.is_empty() {
+    let text = if output.is_empty() {
+        format!(
+            "<harness_notice kind=\"cell_completed\" id=\"{header_id}\" status=\"{status}\" duration=\"{seconds}.{tenths}s\"></harness_notice>"
+        )
+    } else {
         let tail = if output.len() > OUTPUT_TAIL_CAP {
             let cut = output.len() - OUTPUT_TAIL_CAP;
             let cut = output
@@ -276,9 +304,10 @@ pub fn create_background_cell_completion_message(
         } else {
             output
         };
-        text.push_str("\n\n");
-        text.push_str(tail);
-    }
+        format!(
+            "<harness_notice kind=\"cell_completed\" id=\"{header_id}\" status=\"{status}\" duration=\"{seconds}.{tenths}s\">\n{tail}\n</harness_notice>"
+        )
+    };
     let content = if attachments.is_empty() {
         UserContent::Text(text)
     } else {
@@ -910,7 +939,7 @@ state
         assert_eq!(
             message.content,
             UserContent::Text(
-                "[bash-done pid:4321 exit:0]\n\nCommand: \"sleep 12; echo RW_WAKE_DONE\""
+                "<harness_notice kind=\"bash_completed\" pid=\"4321\" exit_code=\"0\">\nCommand: \"sleep 12; echo RW_WAKE_DONE\"\n</harness_notice>"
                     .to_string()
             )
         );
@@ -921,7 +950,7 @@ state
         let message = create_async_bash_completion_message(11, "echo \"done\" && exit 2", 2, 2_000);
         assert_eq!(message.timestamp, 2_000);
         assert!(matches!(message.content, UserContent::Text(text)
-            if text.starts_with("[bash-done pid:11 exit:2]\n\nCommand: \"echo \\\"done\\\" && exit 2\"")));
+            if text.starts_with("<harness_notice kind=\"bash_completed\" pid=\"11\" exit_code=\"2\">\nCommand: \"echo \\\"done\\\" && exit 2\"")));
         let details = message.details.unwrap();
         assert_eq!(details["exitCode"], 2);
     }

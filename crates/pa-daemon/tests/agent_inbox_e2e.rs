@@ -297,7 +297,7 @@ fn inbox_script(request: usize) -> Vec<String> {
                         "id": "call-inbox-3",
                         "type": "function",
                         "function": python_cell(
-                            "from rlm import inbox\nmsgs = await inbox.read()\nafter = await inbox.count()\nheader = msgs[0].text.split(chr(93))[0] + chr(93)\nprint((len(msgs), msgs[0].inbox_class, header, msgs[0].arrived_at_ms > 0, after.count, dict(after.classes)))"
+                            "from rlm import inbox\nmsgs = await inbox.read()\nafter = await inbox.count()\nheader = msgs[0].text.splitlines()[0]\nprint((len(msgs), msgs[0].inbox_class, header, msgs[0].arrived_at_ms > 0, after.count, dict(after.classes)))"
                         )
                     }]
                 }),
@@ -681,6 +681,11 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     let kernel_venv = dir.join("kernel-venv");
     let (url, bodies) = spawn_mock(&NEXT);
     std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .expect("write settings.json");
+    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -798,12 +803,12 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     });
     let after_woken = client.transcript(&active_id);
     assert!(
-        after_woken.contains("[bash-done pid:"),
+        after_woken.contains(r#"kind=\"bash_completed\" pid=\""#),
         "the read returned the notice text: {after_woken}"
     );
     assert!(
-        after_woken.contains("(3, 'bash-done', '[bash-done pid:")
-            && after_woken.contains("exit:1]', True, 0, {})"),
+        after_woken.contains(r#"(3, 'bash-done', '<harness_notice kind=\"bash_completed\" pid=\""#)
+            && after_woken.contains(r#"exit_code=\"1\">', True, 0, {})"#),
         "the read drained all three messages (count 0 after): {after_woken}"
     );
     let rows = client.messages(&active_id);
@@ -811,7 +816,8 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     let notice_at = delivered
         .iter()
         .position(|(text, _)| {
-            text.starts_with("[inbox ") && text.contains("3 new bash-done messages")
+            text.starts_with("<harness_notice kind=\"inbox\" ")
+                && text.contains("3 new bash-done messages")
         })
         .unwrap_or_else(|| panic!("the coalesced short notice never steered: {delivered:?}"));
     let notice_text = delivered[notice_at].0.clone();
@@ -937,7 +943,7 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         .iter()
         .position(|(text, row)| {
             row.get("customType").and_then(Value::as_str) == Some("async_bash_completion")
-                && text.contains("[bash-done pid:")
+                && text.contains("kind=\"bash_completed\" pid=\"")
                 && text.contains("INBOX_E2E_LEGACY")
         })
         .unwrap_or_else(|| {
@@ -986,6 +992,11 @@ fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice
     let socket = dir.join("daemon.sock");
     let kernel_venv = dir.join("kernel-venv");
     let url = spawn_mock_with(&NEXT, drain_run_script, RequestBodies::default());
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .expect("write settings.json");
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -1102,7 +1113,7 @@ fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice
         .iter()
         .filter(|(text, row)| {
             row.get("customType").and_then(Value::as_str) == Some("inbox_notice")
-                || text.starts_with("[inbox ")
+                || text.starts_with("<harness_notice kind=\"inbox\" ")
         })
         .count();
     assert_eq!(
@@ -1137,6 +1148,11 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
     let socket = dir.join("daemon.sock");
     let kernel_venv = dir.join("kernel-venv");
     let url = spawn_mock_with(&NEXT_AM, agent_message_script, RequestBodies::default());
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .expect("write settings.json");
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -1268,7 +1284,7 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
     let notice_candidates = delivered_rows(&rows);
     let notices: Vec<&(String, Value)> = notice_candidates
         .iter()
-        .filter(|(text, _)| text.starts_with("[inbox "))
+        .filter(|(text, _)| text.starts_with("<harness_notice kind=\"inbox\" "))
         .collect();
     assert_eq!(
         notices.len(),
@@ -1471,6 +1487,11 @@ fn a_settled_child_lands_its_child_notice_in_the_parent_inbox() {
         RequestBodies::default(),
     );
     std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+    )
+    .expect("write settings.json");
+    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -1550,7 +1571,9 @@ fn a_settled_child_lands_its_child_notice_in_the_parent_inbox() {
     let delivered = delivered_rows(&rows);
     let notice_at = delivered
         .iter()
-        .position(|(text, _)| text.starts_with("[inbox ") && text.contains("child-exited"))
+        .position(|(text, _)| {
+            text.starts_with("<harness_notice kind=\"inbox\" ") && text.contains("child-exited")
+        })
         .unwrap_or_else(|| panic!("the coalesced short notice never steered: {delivered:?}"));
     let notice_text = delivered[notice_at].0.clone();
     assert!(

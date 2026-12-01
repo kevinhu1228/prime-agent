@@ -358,6 +358,11 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     let socket = dir.join("daemon.sock");
     let url = spawn_mock(&NEXT);
     std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "bashAwaitTimeoutMs": 1000 }).to_string(),
+    )
+    .expect("write settings.json");
+    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -446,48 +451,27 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     // result; a still-running await that reads as a successful empty call is
     // what invites the repeat-await loop.
     assert!(
-        after_turn.contains("The command runs in the background")
+        after_turn.contains("The command continues running in the background")
             && after_turn.contains("do not await it again this turn")
-            && after_turn
-                .contains("end the turn and collect the final result on the completion notice"),
+            && after_turn.contains("end the turn and wait for the harness completion notice"),
         "the tool result lacks the background directive: {after_turn}"
     );
 
-    // Event ORDER, part 2 — the command finishes past the turn, and its
-    // notice wakes the idle session: the completion message lands in the
-    // durable inbox, and the woken reply can only follow the short
-    // steering notice that caused it.
+    // Event ORDER, part 2 — the command finishes past the turn, and at low
+    // concurrency its completion notice delivers INLINE directly (no pull-mode
+    // rlm.inbox.read() round trip), waking the idle session.
     let settled = wait_until(Duration::from_mins(1), || {
         let messages = client.messages(&active_id);
-        (messages.contains("[inbox ") && messages.contains("1 new message (bash-done)"))
-            .then_some(messages)
+        (messages.contains(r#"kind=\"bash_completed\""#)
+            && messages.contains("BOUNDED_AWAIT_E2E_DONE"))
+        .then_some(messages)
     });
     let notice = settled
-        .find("[inbox ")
-        .expect("the inbox arrival notice never landed");
+        .find(r#"kind=\"bash_completed\""#)
+        .expect("the inline bash completion notice never landed");
     assert!(
         notice > turn_end,
         "the notice must land after the turn settled, not inside it: {settled}"
-    );
-    // The inbox journal is the durable copy of the completion message.
-    let session_file = std::fs::read_dir(dir.join("agent").join("sessions"))
-        .expect("sessions dir")
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .expect("the session file");
-    let inbox_journal = session_file
-        .parent()
-        .and_then(Path::parent)
-        .expect("session file grandparent")
-        .join("session-artifacts")
-        .join(session_file.file_stem().expect("session file stem"))
-        .join("inbox.jsonl");
-    let inbox = std::fs::read_to_string(&inbox_journal)
-        .unwrap_or_else(|error| panic!("read {}: {error}", inbox_journal.display()));
-    assert!(
-        inbox.contains("BOUNDED_AWAIT_E2E_DONE"),
-        "the completion message never journaled: {inbox}"
     );
     // The wake itself: the woken reply can only exist after the notice.
     wait_until(Duration::from_mins(1), || {
@@ -498,10 +482,8 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
         woken_after_notice.then_some(messages)
     });
 
-    // The collection pin (the production wiring): the woken turn read the
-    // saved handle, its `bash.consumed` withdrawal drained the pushed
-    // message — the count dropped to zero without a read — and the
-    // journal's last record marks the withdrawal.
+    // At low concurrency, the completion delivered inline directly without
+    // queuing into the pull-mode inbox (`rlm.inbox.count()` stays 0).
     let collected = client.messages(&active_id);
     assert!(
         collected.contains("('COLLECTED', 0)"),
@@ -509,16 +491,7 @@ fn a_bounded_bash_await_degrades_and_the_notice_wakes_the_session() {
     );
     assert!(
         collected.contains("('AFTER', 0, {})"),
-        "the collection drained the inbox message without a read: {collected}"
-    );
-    let journal = std::fs::read_to_string(&inbox_journal)
-        .unwrap_or_else(|error| panic!("re-read {}: {error}", inbox_journal.display()));
-    assert!(
-        journal
-            .lines()
-            .last()
-            .is_some_and(|line| line.contains("\"kind\":\"withdrawn\"")),
-        "the collection journaled its withdrawal: {journal}"
+        "inline delivery leaves zero unread messages in the pull-mode inbox: {collected}"
     );
 
     // Teardown: stop the session through the live supervisor so the worker

@@ -9,7 +9,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
+from .bash import (
+    BashHandle,
+    BashResult,
+    BashSnapshot,
+    bash,
+    persistent_shells,
+    _adjust_active_subagent_count,
+    _set_active_subagent_count,
+    _set_completion_notices_wired,
+    _set_yield_override_seconds,
+)
 from .factory import (
     FACTORY_HELP,
     FactoryEmitError,
@@ -316,7 +326,9 @@ async def _spawn(
         kwargs["kind"] = kind
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
-    return _spawn_handle_from_payload(payload)
+    handle = _spawn_handle_from_payload(payload)
+    _adjust_active_subagent_count(1)
+    return handle
 
 
 def _model_from_payload(payload: Any) -> RLMModel:
@@ -561,7 +573,10 @@ async def collect(
     results = payload.get("results")
     if not isinstance(results, list):
         raise RuntimeError("rlm.collect returned an invalid results list")
-    return [_child_result_from_payload(entry) for entry in results]
+    collected = [_child_result_from_payload(entry) for entry in results]
+    if targets is None:
+        _set_active_subagent_count(sum(1 for row in collected if not row.settled))
+    return collected
 
 
 RLM_PROGRESS_NOTE_MAX_LENGTH = 512
@@ -727,7 +742,9 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
             f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}"
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
-    return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
+    deleted = _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
+    _adjust_active_subagent_count(-1)
+    return deleted
 
 
 async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:

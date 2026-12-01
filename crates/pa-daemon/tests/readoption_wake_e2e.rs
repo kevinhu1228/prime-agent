@@ -418,36 +418,23 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
     });
 
     // THE ASSERT: the detached command finishes after the re-adoption and its
-    // completion notice WAKES the idle session — the message lands in the
-    // durable inbox, its short steering notice wakes, and the woken turn
-    // runs to its reply.
+    // completion notice WAKES the idle session directly inline at low volume,
+    // and the woken turn runs to its reply.
     let messages = wait_until(Duration::from_mins(1), || {
         let messages = client.messages(&active_id);
-        (messages.contains("1 new message (bash-done)")
+        (messages.contains(r#"kind=\"bash_completed\""#)
+            && messages.contains("RW_WAKE_DONE")
             && messages.contains("woken by the bash-done notice"))
         .then_some(messages)
     });
     assert!(
-        messages.contains("[inbox "),
-        "the inbox arrival notice never landed: {messages}"
-    );
-    let journal = session_file
-        .parent()
-        .and_then(Path::parent)
-        .expect("session file grandparent")
-        .join("session-artifacts")
-        .join(&session_id)
-        .join("inbox.jsonl");
-    let inbox = std::fs::read_to_string(&journal)
-        .unwrap_or_else(|error| panic!("read {}: {error}", journal.display()));
-    assert!(
-        inbox.contains("RW_WAKE_DONE"),
-        "the completion message never journaled: {inbox}"
+        messages.contains(r#"<harness_notice kind=\"bash_completed\""#),
+        "the inline bash completion notice never landed: {messages}"
     );
     let file = std::fs::read_to_string(&session_file).expect("session file");
     assert!(
-        !file.contains("async_bash_completion"),
-        "no full notice row steers while the inbox is enabled"
+        file.contains("async_bash_completion"),
+        "low-volume bash completion delivers inline directly"
     );
 
     // Teardown: stop the session through the live supervisor so the worker (and
@@ -707,14 +694,17 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
     );
 }
 
-/// The heartbeat fires the session announced: each fire lands in the inbox
-/// and steers an `inbox_notice` row that names the `heartbeat` class.
+/// The heartbeat fires the session announced: delivered directly as a
+/// `heartbeat_prompt` row at low volume or as an `inbox_notice` row naming
+/// `heartbeat` under pull-mode bursts.
 fn heartbeat_notice_rows(session_file: &Path) -> usize {
     std::fs::read_to_string(session_file).map_or(0, |content| {
         content
             .lines()
             .filter(|line| {
-                line.contains(r#""customType":"inbox_notice""#) && line.contains("heartbeat")
+                line.contains(r#""customType":"heartbeat_prompt""#)
+                    || (line.contains(r#""customType":"inbox_notice""#)
+                        && line.contains("heartbeat"))
             })
             .count()
     })

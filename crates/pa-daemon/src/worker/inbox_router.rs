@@ -75,7 +75,11 @@ pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (Stri
         return (preview, summary);
     }
     let items = batch.iter().map(full_item).collect::<Vec<_>>().join("\n\n");
-    (preview, format!("{summary}\n\n{items}"))
+    if let Some(prefix) = summary.strip_suffix("</harness_notice>") {
+        (preview, format!("{prefix}\n\n{items}\n</harness_notice>"))
+    } else {
+        (preview, format!("{summary}\n\n{items}"))
+    }
 }
 
 /// The row text the model receives at delivery, after the delivery
@@ -119,19 +123,20 @@ pub(crate) fn delivered_notice_text(
         )
     };
     let read = if total_waiting > 0 {
-        " Read them with msgs = await rlm.inbox.read()."
+        " Call `await rlm.inbox.read()` to drain waiting messages."
     } else {
         ""
     };
     (
         format!("Inbox: {summary}"),
         format!(
-            "[inbox {window} UTC] {summary}; {marker} and marked read; total waiting: {total_waiting}.{read}\n\n{items}"
+            "<harness_notice kind=\"inbox\" time=\"{window} UTC\">{summary}; {marker} and marked read; total waiting: {total_waiting}.{read}\n\n{items}\n</harness_notice>"
         ),
     )
 }
 
-/// One item in full: the message text plus its capped output tail.
+/// One item in full: the message text plus its capped output tail (omitted if
+/// the text already embeds that tail).
 fn full_item(message: &InboxMessage) -> String {
     match message
         .meta
@@ -139,7 +144,14 @@ fn full_item(message: &InboxMessage) -> String {
         .and_then(Value::as_str)
         .filter(|tail| !tail.is_empty())
     {
-        Some(tail) => format!("{}\n{}", message.text, capped_tail(tail)),
+        Some(tail) => {
+            let capped = capped_tail(tail);
+            if message.text.contains(capped) {
+                message.text.clone()
+            } else {
+                format!("{}\n{capped}", message.text)
+            }
+        }
         None => message.text.clone(),
     }
 }
