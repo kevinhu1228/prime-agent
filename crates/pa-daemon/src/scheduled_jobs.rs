@@ -307,12 +307,6 @@ impl AgentCronSchedulerHooks for QueueHooks {
                                 engine.withdraw_heartbeat_from_live_inbox(&inbox, &live_job.id)
                             {
                                 if !withdrawn.is_empty() {
-                                    seam.arrivals
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .retain(|message| {
-                                            withdrawn.iter().all(|gone| gone.id != message.id)
-                                        });
                                     crate::worker::refresh_inbox_wake_rows_locked(
                                         &mut core,
                                         &seam.arrivals,
