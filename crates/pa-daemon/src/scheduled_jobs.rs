@@ -291,6 +291,41 @@ impl AgentCronSchedulerHooks for QueueHooks {
             if live_job.status != JobStatus::Active {
                 return Ok(Some("skipped"));
             }
+            // Withdraw any prior Pull-routed durable inbox entry for this heartbeat
+            // and refresh wake rows under this admission lock so switching Pull -> Inline
+            // replaces the older fire instead of executing both.
+            if revalidate_live_claim {
+                let seam = self
+                    .inbox_seam
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(seam) = seam {
+                    if let Some(engine) = seam.engine.upgrade() {
+                        if let Some(inbox) = engine.inbox() {
+                            if let Some(withdrawn) =
+                                engine.withdraw_heartbeat_from_live_inbox(&inbox, &live_job.id)
+                            {
+                                if !withdrawn.is_empty() {
+                                    seam.arrivals
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .retain(|message| {
+                                            withdrawn.iter().all(|gone| gone.id != message.id)
+                                        });
+                                    crate::worker::refresh_inbox_wake_rows_locked(
+                                        &mut core,
+                                        &seam.arrivals,
+                                        &inbox,
+                                    );
+                                }
+                            } else {
+                                return Ok(Some("skipped"));
+                            }
+                        }
+                    }
+                }
+            }
             // A heartbeat rides its live delivery-mode lane; a plain cron job queues on follow-up.
             let rides_steering =
                 heartbeat && !matches!(live_job.delivery_mode, Some(DeliveryMode::FollowUp));
