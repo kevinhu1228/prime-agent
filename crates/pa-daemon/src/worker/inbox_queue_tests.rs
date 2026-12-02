@@ -3259,3 +3259,40 @@ async fn agent_inbox_disabled_kill_switch_delivers_long_message_verbatim() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn inline_agent_message_delivery_rejects_closed_or_shutting_down_session_under_core_lock() {
+    let (worker, _inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline" }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    // 1. Shutdown requested rejects inline delivery without enqueueing.
+    worker.core.lock().unwrap().shutdown_requested = true;
+    let resp = deliver_agent_message(&worker, "after shutdown").await;
+    assert!(
+        !resp.success,
+        "shutdown session must reject inline delivery"
+    );
+    assert!(steering_rows(&worker).is_empty());
+
+    // 2. Closed engine rejects inline delivery even when `agentInbox.enabled: false`.
+    worker.core.lock().unwrap().shutdown_requested = false;
+    std::fs::write(
+        dir.join("agent/settings.json"),
+        json!({ "agentInbox": { "enabled": false } }).to_string(),
+    )
+    .unwrap();
+    worker
+        .agent_engine
+        .as_ref()
+        .expect("faux worker has engine")
+        .mark_session_closed();
+    let resp = deliver_agent_message(&worker, "after close").await;
+    assert!(!resp.success, "closed engine must reject inline delivery");
+    assert_eq!(resp.error.as_deref(), Some("Target session is closed"));
+    assert!(steering_rows(&worker).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

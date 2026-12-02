@@ -15,10 +15,12 @@ from .bash import (
     BashSnapshot,
     bash,
     persistent_shells,
-    _adjust_active_subagent_count,
+    _mark_subagent_active,
+    _mark_subagent_inactive,
     _set_active_subagent_count,
     _set_completion_notices_wired,
     _set_yield_override_seconds,
+    _sync_active_subagents,
 )
 from .factory import (
     FACTORY_HELP,
@@ -327,7 +329,7 @@ async def _spawn(
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     handle = _spawn_handle_from_payload(payload)
-    _adjust_active_subagent_count(1)
+    _mark_subagent_active(handle.rlm_child_id)
     return handle
 
 
@@ -471,7 +473,12 @@ async def list_subagents() -> list[RLMSubagent]:
     entries = payload.get("subagents")
     if not isinstance(entries, list):
         raise RuntimeError("rlm.list_subagents returned an invalid subagents registry")
-    return [_subagent_from_payload(entry) for entry in entries]
+    subagents = [_subagent_from_payload(entry) for entry in entries]
+    _sync_active_subagents(
+        (row.rlm_child_id for row in subagents if row.status == "running"),
+        full_snapshot=True,
+    )
+    return subagents
 
 
 def _collect_target_selector(target: Any, what: str = "collect target") -> str:
@@ -574,8 +581,11 @@ async def collect(
     if not isinstance(results, list):
         raise RuntimeError("rlm.collect returned an invalid results list")
     collected = [_child_result_from_payload(entry) for entry in results]
-    if targets is None:
-        _set_active_subagent_count(sum(1 for row in collected if not row.settled))
+    _sync_active_subagents(
+        (row.rlm_child_id for row in collected if not row.settled),
+        settled_ids=(row.rlm_child_id for row in collected if row.settled),
+        full_snapshot=not selectors,
+    )
     return collected
 
 
@@ -743,7 +753,7 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
     deleted = _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
-    _adjust_active_subagent_count(-1)
+    _mark_subagent_inactive(deleted.rlm_child_id)
     return deleted
 
 

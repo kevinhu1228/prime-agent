@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
@@ -76,6 +76,7 @@ _BASH_AWAIT_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_S"
 _COMPLETION_NOTICE_OUTPUT_WIRE_CAP = 128 * 1024
 _yield_override_seconds: float | None = None
 _active_subagent_count = 0
+_active_subagent_ids: set[str] = set()
 _active_subagent_lock = threading.Lock()
 
 
@@ -105,22 +106,54 @@ def _set_active_subagent_count(count: int) -> None:
     """Record the latest known count of active child subagents."""
     global _active_subagent_count
     with _active_subagent_lock:
+        _active_subagent_ids.clear()
         _active_subagent_count = max(0, int(count))
 
 
-def _adjust_active_subagent_count(delta: int) -> None:
-    """Adjust the tracked active subagent count by `delta` (clamped at 0)."""
+def _mark_subagent_active(child_id: str) -> None:
+    """Track a spawned or running direct child subagent by id."""
     global _active_subagent_count
     with _active_subagent_lock:
-        _active_subagent_count = max(0, _active_subagent_count + int(delta))
+        _active_subagent_ids.add(child_id)
+        _active_subagent_count = len(_active_subagent_ids)
+
+
+def _mark_subagent_inactive(child_id: str) -> None:
+    """Stop tracking a settled or deleted direct child subagent by id."""
+    global _active_subagent_count
+    with _active_subagent_lock:
+        _active_subagent_ids.discard(child_id)
+        _active_subagent_count = len(_active_subagent_ids)
+
+
+def _sync_active_subagents(
+    active_ids: Iterable[str],
+    *,
+    settled_ids: Iterable[str] = (),
+    full_snapshot: bool = False,
+) -> None:
+    """Reconcile tracked active subagent ids from a full or targeted snapshot."""
+    global _active_subagent_count
+    with _active_subagent_lock:
+        if full_snapshot:
+            _active_subagent_ids.clear()
+            _active_subagent_ids.update(active_ids)
+        else:
+            _active_subagent_ids.update(active_ids)
+            _active_subagent_ids.difference_update(settled_ids)
+        _active_subagent_count = len(_active_subagent_ids)
 
 
 def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
-    """Count active concurrent work (other running bash handles + active subagents)."""
+    """Count active concurrent work (other running bash/persistent handles + active subagents)."""
     with _live_lock:
-        other_running_bash = sum(
-            1 for handle in _live_handles if handle is not exclude and handle._result is None
-        )
+        running_ids = {
+            id(handle) for handle in _live_handles if handle is not exclude and handle._result is None
+        }
+        for handle in _activity_handles.values():
+            if handle is not exclude and handle._result is None:
+                running_ids.add(id(handle))
+        other_running_bash = len(running_ids)
     with _active_subagent_lock:
         subagents = _active_subagent_count
     return other_running_bash + subagents

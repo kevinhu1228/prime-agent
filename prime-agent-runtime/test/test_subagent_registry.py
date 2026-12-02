@@ -601,3 +601,130 @@ class RlmCollectTest(unittest.TestCase):
         with patch.object(rlm_module, "host_request", host_request):
             with self.assertRaisesRegex(RuntimeError, "invalid status"):
                 asyncio.run(rlm_module.rlm.collect())
+
+    def test_active_subagent_tracking_handles_targeted_collect_and_settled_deletes(self) -> None:
+        import sys
+
+        bash_module = sys.modules["rlm.bash"]
+        bash_module._set_active_subagent_count(0)
+        self.addCleanup(bash_module._set_active_subagent_count, 0)
+
+        def _spawn_reply(child_id: str, name: str) -> dict:
+            return {
+                "rlm_child_id": child_id,
+                "name": name,
+                "session_dir": f"/tmp/{child_id}",
+                "model": "anthropic/claude-sonnet-4-5",
+            }
+
+        def _subagent_row(child_id: str, name: str, status: str) -> dict:
+            return {
+                "rlm_child_id": child_id,
+                "active_session_id": f"active-{child_id}",
+                "session_id": f"session-{child_id}",
+                "session_name": name,
+                "session_dir": f"/tmp/{child_id}",
+                "status": status,
+            }
+
+        async def _scenario() -> None:
+            # Spawn 3 workers -> 3 active.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(
+                    side_effect=[
+                        _spawn_reply("sub-1", "w1"),
+                        _spawn_reply("sub-2", "w2"),
+                        _spawn_reply("sub-3", "w3"),
+                    ]
+                ),
+            ):
+                h1 = await rlm_module.rlm.spawn("task 1", name="w1")
+                h2 = await rlm_module.rlm.spawn("task 2", name="w2")
+                _h3 = await rlm_module.rlm.spawn("task 3", name="w3")
+            self.assertEqual(bash_module._active_subagent_count, 3)
+
+            # Targeted collect(h1) marks sub-1 settled -> 2 active.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(
+                    return_value={
+                        "results": [
+                            {"rlm_child_id": "sub-1", "status": "done", "settled": True},
+                        ]
+                    }
+                ),
+            ):
+                await rlm_module.rlm.collect(h1)
+            self.assertEqual(bash_module._active_subagent_count, 2)
+
+            # Targeted collect([h1, h2]) keeps sub-2 running and sub-1 settled -> still 2 active.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(
+                    return_value={
+                        "results": [
+                            {"rlm_child_id": "sub-1", "status": "done", "settled": True},
+                            {"rlm_child_id": "sub-2", "status": "running", "settled": False},
+                        ]
+                    }
+                ),
+            ):
+                await rlm_module.rlm.collect([h1, h2])
+            self.assertEqual(bash_module._active_subagent_count, 2)
+
+            # Deleting already-settled sub-1 (and retrying delete) must NOT undercount running sub-2/sub-3.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(return_value={"subagent": _subagent_row("sub-1", "w1", "completed")}),
+            ):
+                await rlm_module.rlm.delete_subagent(h1)
+                await rlm_module.rlm.delete_subagent(h1)
+            self.assertEqual(bash_module._active_subagent_count, 2)
+
+            # Deleting running sub-2 drops active count to 1.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(return_value={"subagent": _subagent_row("sub-2", "w2", "cancelled")}),
+            ):
+                await rlm_module.rlm.delete_subagent(h2)
+            self.assertEqual(bash_module._active_subagent_count, 1)
+
+            # list_subagents() reconciles the full active set.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(
+                    return_value={
+                        "subagents": [
+                            _subagent_row("sub-3", "w3", "completed"),
+                            _subagent_row("sub-4", "w4", "running"),
+                        ]
+                    }
+                ),
+            ):
+                await rlm_module.rlm.list_subagents()
+            self.assertEqual(bash_module._active_subagent_count, 1)
+
+            # Empty list collect([]) is a full snapshot and clears once all settle.
+            with patch.object(
+                rlm_module,
+                "host_request",
+                AsyncMock(
+                    return_value={
+                        "results": [
+                            {"rlm_child_id": "sub-3", "status": "done", "settled": True},
+                            {"rlm_child_id": "sub-4", "status": "done", "settled": True},
+                        ]
+                    }
+                ),
+            ):
+                await rlm_module.rlm.collect([])
+            self.assertEqual(bash_module._active_subagent_count, 0)
+
+        asyncio.run(_scenario())

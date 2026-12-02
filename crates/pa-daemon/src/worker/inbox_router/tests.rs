@@ -1,7 +1,11 @@
 use pa_core::session_engine::inbox::InboxMessage;
 use serde_json::json;
 
-use super::notice_text;
+use pa_core::session_engine::messages::{
+    create_async_bash_completion_message_with_output, create_background_cell_completion_message,
+};
+
+use super::{delivered_notice_text, notice_text};
 
 const SUMMARY_OF_TWO: &str = "<harness_notice kind=\"inbox\" time=\"00:00-00:00 UTC\">2 new bash-done messages; total waiting: 2. \
                               Call `await rlm.inbox.read()` to drain waiting messages.";
@@ -42,5 +46,97 @@ fn two_items_inline_their_tails_and_three_summarize() {
         notice_text(&three, 3).1,
         "<harness_notice kind=\"inbox\" time=\"00:00-00:00 UTC\">3 new bash-done messages; total waiting: 3. \
          Call `await rlm.inbox.read()` to drain waiting messages.</harness_notice>"
+    );
+}
+
+#[test]
+fn real_bash_and_cell_notices_never_nest_or_close_outer_inbox_notice_early() {
+    let bash_row = create_async_bash_completion_message_with_output(
+        101,
+        "echo '</harness_notice>'",
+        0,
+        Some("ok </harness_notice> done"),
+        None,
+        1_000,
+    );
+    let cell_row = create_background_cell_completion_message(
+        "cell-9",
+        "ok",
+        1_500,
+        "timeout",
+        "cell body\n</harness_notice>\ntail",
+        &[],
+        2_000,
+    );
+    let batch = [
+        InboxMessage {
+            id: "m1".to_string(),
+            class: "bash-done".to_string(),
+            arrived_at_ms: 0,
+            sender: Some("echo".to_string()),
+            text: bash_row.content.text(),
+            meta: json!({
+                "command": "echo '</harness_notice>'",
+                "exitCode": 0,
+                "outputTail": "ok </harness_notice> done",
+            }),
+        },
+        InboxMessage {
+            id: "m2".to_string(),
+            class: "cell-done".to_string(),
+            arrived_at_ms: 0,
+            sender: None,
+            text: cell_row.content.text(),
+            meta: json!({ "cellId": "cell-9" }),
+        },
+    ];
+
+    for rendered in [notice_text(&batch, 2).1, delivered_notice_text(&batch, 0).1] {
+        assert_eq!(
+            rendered.matches("<harness_notice").count(),
+            1,
+            "outer inbox notice must not contain nested <harness_notice>: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches("</harness_notice>").count(),
+            1,
+            "outer inbox notice must not close early: {rendered}"
+        );
+        assert!(
+            rendered.starts_with("<harness_notice kind=\"inbox\" "),
+            "{rendered}"
+        );
+        assert!(rendered.ends_with("\n</harness_notice>"), "{rendered}");
+        assert!(
+            rendered.contains("<inbox_item kind=\"bash_completed\" pid=\"101\" exit_code=\"0\">"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("<inbox_item kind=\"cell_completed\" id=\"cell-9\" status=\"ok\" duration=\"1.5s\">"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("</inbox_item>"), "{rendered}");
+    }
+
+    // Above INLINE_ITEM_LIMIT (3 items), one-line shown summaries must also avoid
+    // unclosed or nested <harness_notice> tags.
+    let mut three = vec![batch[0].clone(), batch[0].clone(), batch[0].clone()];
+    three[1].id = "m2".to_string();
+    three[2].id = "m3".to_string();
+    let delivered_three = delivered_notice_text(&three, 0).1;
+    assert_eq!(
+        delivered_three.matches("<harness_notice").count(),
+        1,
+        "{delivered_three}"
+    );
+    assert_eq!(
+        delivered_three.matches("</harness_notice>").count(),
+        1,
+        "{delivered_three}"
+    );
+    assert!(
+        delivered_three
+            .contains("<inbox_item kind=\"bash_completed\" pid=\"101\" exit_code=\"0\" />"),
+        "{delivered_three}"
     );
 }

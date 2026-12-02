@@ -775,3 +775,116 @@ async fn a_retired_slot_refuses_the_heartbeat_withdrawal() {
         .is_none());
     assert_eq!(inbox.count().0, 1, "the retired store stayed untouched");
 }
+
+#[tokio::test]
+async fn inline_routed_heartbeat_revalidates_live_claim_and_uses_live_job() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-inline-live-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = write_active_session(&dir);
+    let core = Arc::new(std::sync::Mutex::new(
+        crate::worker::SessionCore::test_core(None, "/w".to_string()),
+    ));
+    let (engine, engine_dir) = crate::agent_engine::tests::faux_engine_with_settings(
+        &serde_json::json!({ "responses": ["ack"] }),
+        0,
+    );
+    let scheduled = Arc::new(ScheduledJobs::new(
+        Arc::clone(&core),
+        Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        Arc::new(crate::user_bash::UserBash::new()),
+        Arc::new(crate::worker::EventPump::new()),
+        Arc::new(std::sync::Mutex::new(None)),
+    ));
+    let agent_dir = engine_dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    // Default `auto` mode routes low-frequency heartbeats inline.
+    scheduled.set_inbox_seam(
+        std::sync::Arc::downgrade(&engine),
+        pa_core::session_engine::inbox::InboxArrivals::default(),
+        agent_dir,
+    );
+
+    // 1. Rewriting prompt + delivery mode before the stale snapshot fires must
+    // build the inline row from the live job and place it on the live lane.
+    let stale_job = claimed_heartbeat(
+        scheduled.store(),
+        &session,
+        "old stale prompt",
+        DeliveryMode::Steer,
+    );
+    scheduled
+        .store()
+        .update_rlm_heartbeat(
+            &session.0,
+            &stale_job.id,
+            &pa_core::cron::store::RlmHeartbeatUpdate {
+                prompt: Some("updated live prompt".to_string()),
+                delivery_mode: Some(DeliveryMode::FollowUp),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("rewrite lands");
+    let hooks = Arc::clone(&scheduled.hooks);
+    let stale_for_rewrite = stale_job.clone();
+    let run =
+        tokio::spawn(
+            async move { AgentCronSchedulerHooks::run_job(&*hooks, &stale_for_rewrite).await },
+        );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let parked = loop {
+        let popped = {
+            let mut core = core.lock().unwrap();
+            assert!(
+                core.steering.is_empty(),
+                "live follow-up job must not land on stale steer lane"
+            );
+            core.follow_up.pop_front()
+        };
+        if let Some(item) = popped {
+            break item;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inline fire never parked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert!(
+        parked.message.contains("updated live prompt"),
+        "expected live prompt, got: {}",
+        parked.message
+    );
+    assert!(
+        !parked.message.contains("old stale prompt"),
+        "{}",
+        parked.message
+    );
+    let _ = parked
+        .done
+        .unwrap()
+        .send(crate::worker::TurnSettle::Completed);
+    assert_eq!(run.await.unwrap().unwrap(), None);
+
+    // 2. Pausing the heartbeat before a stale snapshot fires must skip cleanly
+    // without enqueueing anything on either lane.
+    scheduled
+        .store()
+        .manage_heartbeat(
+            &session.0,
+            &stale_job.id,
+            HeartbeatManagementAction::Pause,
+            crate::util::now_ms() + 1_000,
+        )
+        .unwrap()
+        .expect("pause lands");
+    let verdict = AgentCronSchedulerHooks::run_job(&*scheduled.hooks, &stale_job)
+        .await
+        .expect("stale paused fire answers");
+    assert_eq!(verdict, Some("skipped"));
+    let core = core.lock().unwrap();
+    assert!(
+        core.steering.is_empty() && core.follow_up.is_empty(),
+        "paused inline heartbeat must not enqueue"
+    );
+}

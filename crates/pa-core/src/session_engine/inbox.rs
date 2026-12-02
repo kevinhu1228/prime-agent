@@ -903,7 +903,9 @@ pub fn format_inline_notice_text(
     if max_chars == 0 || total_chars <= max_chars {
         return text.to_string();
     }
-    let half = (max_chars.saturating_mul(45) / 100).max(64);
+    let half = (max_chars.saturating_mul(45) / 100)
+        .max(64)
+        .min(max_chars / 2);
     let head_end = char_offset_to_byte(text, half);
     let head_slice = snap_head_newline(&text[..head_end]);
     let tail_start = char_offset_to_byte(text, total_chars.saturating_sub(half));
@@ -958,8 +960,11 @@ pub fn spill_and_format_inline_notice(
     if let Some(extra) = extra_lookup_hint.filter(|h| !h.trim().is_empty()) {
         hints.push(extra.to_string());
     }
-    let combined = (!hints.is_empty()).then(|| hints.join("; "));
-    format_inline_notice_text(text, max_chars, combined.as_deref())
+    if hints.is_empty() {
+        return text.to_string();
+    }
+    let combined = hints.join("; ");
+    format_inline_notice_text(text, max_chars, Some(&combined))
 }
 
 /// Apply inline head+tail+lookup truncation to a typed [`CustomMessage`].
@@ -2197,6 +2202,58 @@ mod tests {
             .collect();
         assert_eq!(spill_files.len(), 1);
         assert_eq!(std::fs::read_to_string(&spill_files[0]).unwrap(), long);
+    }
+
+    #[test]
+    fn inline_truncation_avoids_overlap_on_short_inputs_and_preserves_text_without_lookup_hint() {
+        // Short input (< 128 chars) exceeding a small max_chars must not duplicate
+        // overlapping head/tail slices or claim 0 chars omitted.
+        let short_over: String = (0..100)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let formatted = format_inline_notice_text(&short_over, 40, Some("see file"));
+        assert!(
+            formatted.contains("... [60 chars omitted; see file] ..."),
+            "{formatted}"
+        );
+        assert!(formatted.starts_with(&short_over[..20]), "{formatted}");
+        assert!(formatted.ends_with(&short_over[80..]), "{formatted}");
+
+        // Also check max_chars just below total_chars (< 128).
+        let text_80 = "0123456789".repeat(8);
+        let formatted_80 = format_inline_notice_text(&text_80, 70, None);
+        assert!(
+            formatted_80.contains("... [10 chars omitted] ..."),
+            "{formatted_80}"
+        );
+
+        // When spilling is unavailable or fails AND no extra lookup hint exists,
+        // return the original text verbatim instead of losing omitted content.
+        let long = "z".repeat(500);
+        assert_eq!(
+            spill_and_format_inline_notice(&long, 100, None, "agent-message", None),
+            long
+        );
+        // Simulate spill failure by passing a regular file as the spill directory.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let not_a_dir = dir.path().join("blocker");
+        std::fs::write(&not_a_dir, "file").expect("blocker file");
+        assert_eq!(
+            spill_and_format_inline_notice(&long, 100, Some(&not_a_dir), "agent-message", None),
+            long
+        );
+        // With an explicit extra lookup hint, truncation still proceeds even if spilling fails.
+        let with_hint = spill_and_format_inline_notice(
+            &long,
+            100,
+            Some(&not_a_dir),
+            "bash-done",
+            Some("inspect handle.output()"),
+        );
+        assert!(
+            with_hint.contains("chars omitted; inspect handle.output()"),
+            "{with_hint}"
+        );
     }
 
     /// The notice row: `content` is the notice text byte-identical (the

@@ -520,6 +520,25 @@ impl Worker {
         }
         let (id, queued, snapshot, target) = {
             let (mut core, inputs) = self.summary_inputs();
+            // Recheck liveness under the core lock (mirroring
+            // `admit_inbox_notice_locked`): `handle_kill` may have marked the
+            // session closed, flipped `core.created = false`, and cleared the
+            // lanes between the early check and this critical section.
+            if !core.created
+                || core.shutdown_requested
+                || self
+                    .agent_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.session_is_closed())
+            {
+                drop(core);
+                return response_failure(
+                    None,
+                    "worker_deliver_message",
+                    "Target session is closed",
+                    None,
+                );
+            }
             let pending = core.steering.len() + core.follow_up.len();
             if let Err(error) =
                 pa_core::session_engine::agent_messaging::assert_agent_message_queue_capacity(

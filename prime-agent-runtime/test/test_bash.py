@@ -1646,6 +1646,43 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(snapshot, bash_module.BashSnapshot)
         self.assertLess(snapshot.duration, 2.2)
 
+    async def test_active_background_concurrency_counts_persistent_handles_without_shutdown_kill(self):
+        bash_module._set_active_subagent_count(0)
+        self.addCleanup(bash_module._set_active_subagent_count, 0)
+        class _FakePersistent:
+            def __init__(self) -> None:
+                self._result = None
+
+        fake_persistent = [_FakePersistent() for _ in range(16)]
+        # Register synthetic running handles only in _activity_handles (mirroring
+        # PersistentBashHandle, which stays out of _live_handles so exit cleanup
+        # does not kill persistent shells).
+        keys = [f"test-persistent-{i}" for i in range(len(fake_persistent))]
+        with bash_module._live_lock:
+            for key, handle in zip(keys, fake_persistent):
+                bash_module._activity_handles[key] = handle  # type: ignore[assignment]
+        def _cleanup():
+            with bash_module._live_lock:
+                for key in keys:
+                    bash_module._activity_handles.pop(key, None)
+        self.addCleanup(_cleanup)
+
+        # None were added to _live_handles, yet all 16 count toward concurrency.
+        with bash_module._live_lock:
+            for handle in fake_persistent:
+                self.assertNotIn(handle, bash_module._live_handles)
+        self.assertGreaterEqual(bash_module._active_background_concurrency(), 16)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 1.0)
+        # Excluding one persistent handle lowers the count by 1.
+        self.assertEqual(
+            bash_module._active_background_concurrency(exclude=fake_persistent[0]),  # type: ignore[arg-type]
+            bash_module._active_background_concurrency() - 1,
+        )
+        # Finished persistent handles stop contributing.
+        for handle in fake_persistent:
+            handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
+
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
