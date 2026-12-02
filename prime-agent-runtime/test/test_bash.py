@@ -1629,12 +1629,27 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         # Live active subagents + other running bash handles drive the effective bound.
         bash_module._set_active_subagent_count(0)
         self.addCleanup(bash_module._set_active_subagent_count, 0)
+        self.assertEqual(bash_module._active_subagent_count(), 0)
         self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
 
         bash_module._set_active_subagent_count(4)
+        self.assertEqual(bash_module._active_subagent_count(), 4)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 10.0)
+
+        # Marking/unmarking a real subagent id stays in sync with `_set_active_subagent_count`
+        # instead of wiping the synthetic load set.
+        bash_module._mark_subagent_active("sub-live-1")
+        self.assertEqual(bash_module._active_subagent_count(), 5)
+        bash_module._mark_subagent_active("sub-live-2")
+        self.assertEqual(bash_module._active_subagent_count(), 6)
+        self.assertEqual(bash_module._effective_yield_after_seconds(), 4.0)
+        bash_module._mark_subagent_inactive("sub-live-1")
+        bash_module._sync_active_subagents((), settled_ids=("sub-live-2",), full_snapshot=False)
+        self.assertEqual(bash_module._active_subagent_count(), 4)
         self.assertEqual(bash_module._effective_yield_after_seconds(), 10.0)
 
         bash_module._set_active_subagent_count(16)
+        self.assertEqual(bash_module._active_subagent_count(), 16)
         self.assertEqual(bash_module._effective_yield_after_seconds(), 1.0)
 
         # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command

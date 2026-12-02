@@ -643,7 +643,7 @@ class RlmCollectTest(unittest.TestCase):
                 h1 = await rlm_module.rlm.spawn("task 1", name="w1")
                 h2 = await rlm_module.rlm.spawn("task 2", name="w2")
                 _h3 = await rlm_module.rlm.spawn("task 3", name="w3")
-            self.assertEqual(bash_module._active_subagent_count, 3)
+            self.assertEqual(bash_module._active_subagent_count(), 3)
 
             # Targeted collect(h1) marks sub-1 settled -> 2 active.
             with patch.object(
@@ -658,7 +658,7 @@ class RlmCollectTest(unittest.TestCase):
                 ),
             ):
                 await rlm_module.rlm.collect(h1)
-            self.assertEqual(bash_module._active_subagent_count, 2)
+            self.assertEqual(bash_module._active_subagent_count(), 2)
 
             # Targeted collect([h1, h2]) keeps sub-2 running and sub-1 settled -> still 2 active.
             with patch.object(
@@ -674,7 +674,7 @@ class RlmCollectTest(unittest.TestCase):
                 ),
             ):
                 await rlm_module.rlm.collect([h1, h2])
-            self.assertEqual(bash_module._active_subagent_count, 2)
+            self.assertEqual(bash_module._active_subagent_count(), 2)
 
             # Deleting already-settled sub-1 (and retrying delete) must NOT undercount running sub-2/sub-3.
             with patch.object(
@@ -684,7 +684,7 @@ class RlmCollectTest(unittest.TestCase):
             ):
                 await rlm_module.rlm.delete_subagent(h1)
                 await rlm_module.rlm.delete_subagent(h1)
-            self.assertEqual(bash_module._active_subagent_count, 2)
+            self.assertEqual(bash_module._active_subagent_count(), 2)
 
             # Deleting running sub-2 drops active count to 1.
             with patch.object(
@@ -693,7 +693,7 @@ class RlmCollectTest(unittest.TestCase):
                 AsyncMock(return_value={"subagent": _subagent_row("sub-2", "w2", "cancelled")}),
             ):
                 await rlm_module.rlm.delete_subagent(h2)
-            self.assertEqual(bash_module._active_subagent_count, 1)
+            self.assertEqual(bash_module._active_subagent_count(), 1)
 
             # list_subagents() reconciles the full active set.
             with patch.object(
@@ -709,7 +709,7 @@ class RlmCollectTest(unittest.TestCase):
                 ),
             ):
                 await rlm_module.rlm.list_subagents()
-            self.assertEqual(bash_module._active_subagent_count, 1)
+            self.assertEqual(bash_module._active_subagent_count(), 1)
 
             # Empty list collect([]) is a full snapshot and clears once all settle.
             with patch.object(
@@ -725,6 +725,83 @@ class RlmCollectTest(unittest.TestCase):
                 ),
             ):
                 await rlm_module.rlm.collect([])
-            self.assertEqual(bash_module._active_subagent_count, 0)
+            self.assertEqual(bash_module._active_subagent_count(), 0)
+
+        asyncio.run(_scenario())
+
+    def test_inbox_read_reconciles_terminal_child_notices_without_ratcheting(self) -> None:
+        import sys
+
+        bash_module = sys.modules["rlm.bash"]
+        bash_module._set_active_subagent_count(0)
+        self.addCleanup(bash_module._set_active_subagent_count, 0)
+
+        async def _scenario() -> None:
+            # 20 sequential spawns where each child settles via child-exited or child-failed
+            # drained through rlm.inbox.read() (never calling collect/list_subagents).
+            for i in range(20):
+                child_id = f"sub-seq-{i}"
+                name = f"worker-{i}"
+                notice_class = "child-exited" if i % 2 == 0 else "child-failed"
+                with patch.object(
+                    rlm_module,
+                    "host_request",
+                    AsyncMock(
+                        return_value={
+                            "rlm_child_id": child_id,
+                            "name": name,
+                            "session_dir": f"/tmp/{child_id}",
+                            "model": "anthropic/claude-sonnet-4-5",
+                        }
+                    ),
+                ):
+                    await rlm_module.rlm.spawn(f"task {i}", name=name)
+                self.assertEqual(bash_module._active_subagent_count(), 1)
+
+                # Non-terminal notices (e.g. agent-message) leave the running child tracked.
+                with patch.object(
+                    rlm_module,
+                    "host_request",
+                    AsyncMock(
+                        return_value={
+                            "messages": [
+                                {
+                                    "id": f"msg-progress-{i}",
+                                    "class": "agent-message",
+                                    "arrivedAtMs": 100 + i,
+                                    "sender": name,
+                                    "text": "working",
+                                    "meta": {"id": f"am-{i}", "relationship": "child"},
+                                }
+                            ]
+                        }
+                    ),
+                ), patch.object(rlm_module, "emit"):
+                    await rlm_module.rlm.inbox.read()
+                self.assertEqual(bash_module._active_subagent_count(), 1)
+
+                # Terminal child notice removes child_id from _active_subagent_ids.
+                with patch.object(
+                    rlm_module,
+                    "host_request",
+                    AsyncMock(
+                        return_value={
+                            "messages": [
+                                {
+                                    "id": f"msg-term-{i}",
+                                    "class": notice_class,
+                                    "arrivedAtMs": 200 + i,
+                                    "sender": name,
+                                    "text": f"[{notice_class} child:{name}]",
+                                    "meta": {"childId": child_id, "sessionName": name},
+                                }
+                            ]
+                        }
+                    ),
+                ), patch.object(rlm_module, "emit"):
+                    await rlm_module.rlm.inbox.read()
+                self.assertEqual(bash_module._active_subagent_count(), 0)
+
+            self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
 
         asyncio.run(_scenario())

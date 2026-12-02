@@ -788,9 +788,10 @@ async fn inline_routed_heartbeat_revalidates_live_claim_and_uses_live_job() {
         &serde_json::json!({ "responses": ["ack"] }),
         0,
     );
+    let work_notify = Arc::new(crate::worker::WorkNotify::new(Arc::default()));
     let scheduled = Arc::new(ScheduledJobs::new(
         Arc::clone(&core),
-        Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        Arc::clone(&work_notify),
         Arc::new(crate::user_bash::UserBash::new()),
         Arc::new(crate::worker::EventPump::new()),
         Arc::new(std::sync::Mutex::new(None)),
@@ -831,25 +832,26 @@ async fn inline_routed_heartbeat_revalidates_live_claim_and_uses_live_job() {
         tokio::spawn(
             async move { AgentCronSchedulerHooks::run_job(&*hooks, &stale_for_rewrite).await },
         );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let parked = loop {
-        let popped = {
-            let mut core = core.lock().unwrap();
-            assert!(
-                core.steering.is_empty(),
-                "live follow-up job must not land on stale steer lane"
-            );
-            core.follow_up.pop_front()
-        };
-        if let Some(item) = popped {
-            break item;
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notified = work_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut core = core.lock().unwrap();
+                assert!(
+                    core.steering.is_empty(),
+                    "live follow-up job must not land on stale steer lane"
+                );
+                if let Some(item) = core.follow_up.pop_front() {
+                    return item;
+                }
+            }
+            notified.await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "inline fire never parked"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    };
+    })
+    .await
+    .expect("inline fire never parked");
     assert!(
         parked.message.contains("updated live prompt"),
         "expected live prompt, got: {}",
@@ -887,4 +889,157 @@ async fn inline_routed_heartbeat_revalidates_live_claim_and_uses_live_job() {
         core.steering.is_empty() && core.follow_up.is_empty(),
         "paused inline heartbeat must not enqueue"
     );
+}
+
+#[tokio::test]
+async fn pull_routed_heartbeat_replaces_waiting_inline_fire() {
+    for (initial_mode, pull_mode) in [
+        (DeliveryMode::Steer, DeliveryMode::Steer),
+        (DeliveryMode::FollowUp, DeliveryMode::Steer),
+        (DeliveryMode::Steer, DeliveryMode::FollowUp),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("pa-sched-inline-to-pull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = write_active_session(&dir);
+        let core = Arc::new(std::sync::Mutex::new(
+            crate::worker::SessionCore::test_core(None, "/w".to_string()),
+        ));
+        let (engine, engine_dir) = crate::agent_engine::tests::faux_engine_with_settings(
+            &serde_json::json!({ "responses": ["ack"] }),
+            0,
+        );
+        let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::open(Some(
+            engine_dir.path(),
+        )));
+        engine.set_inbox(Arc::clone(&inbox));
+        let work_notify = Arc::new(crate::worker::WorkNotify::new(Arc::default()));
+        let scheduled = Arc::new(ScheduledJobs::new(
+            Arc::clone(&core),
+            Arc::clone(&work_notify),
+            Arc::new(crate::user_bash::UserBash::new()),
+            Arc::new(crate::worker::EventPump::new()),
+            Arc::new(std::sync::Mutex::new(None)),
+        ));
+        let agent_dir = engine_dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        // Start in inline mode (default `auto` routes low-frequency heartbeats inline).
+        scheduled.set_inbox_seam(
+            std::sync::Arc::downgrade(&engine),
+            pa_core::session_engine::inbox::InboxArrivals::default(),
+            agent_dir.clone(),
+        );
+
+        let job = claimed_heartbeat(
+            scheduled.store(),
+            &session,
+            "first inline fire",
+            initial_mode,
+        );
+        let queue_key = format!("heartbeat:{}", job.id);
+        let hooks = Arc::clone(&scheduled.hooks);
+        let inline_job = job.clone();
+        let inline_run =
+            tokio::spawn(
+                async move { AgentCronSchedulerHooks::run_job(&*hooks, &inline_job).await },
+            );
+
+        // Wait via the observable work_notify signal until the inline fire parks.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notified = work_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let core = core.lock().unwrap();
+                    let parked = core
+                        .steering
+                        .iter()
+                        .chain(core.follow_up.iter())
+                        .any(|item| item.queue_key.as_deref() == Some(queue_key.as_str()));
+                    if parked {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("initial inline fire parked");
+
+        // Simulate an active streaming turn while the inline fire waits queued.
+        core.lock().unwrap().busy = true;
+
+        // Switch routing to Pull and update the prompt / delivery mode.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+        )
+        .unwrap();
+        let updated_job = scheduled
+            .store()
+            .update_rlm_heartbeat(
+                &session.0,
+                &job.id,
+                &pa_core::cron::store::RlmHeartbeatUpdate {
+                    prompt: Some("replacement pull fire".to_string()),
+                    delivery_mode: Some(pull_mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("rewrite lands");
+        // Steer-mode snapshots fire during a busy turn (FollowUp defers while
+        // streaming); when `pull_mode` is FollowUp we pass the pre-rewrite Steer
+        // snapshot so `route_heartbeat_fire` reads the live FollowUp mode.
+        let second_fire_snapshot = if matches!(pull_mode, DeliveryMode::Steer) {
+            updated_job
+        } else {
+            job.clone()
+        };
+
+        let verdict = AgentCronSchedulerHooks::run_job(&*scheduled.hooks, &second_fire_snapshot)
+            .await
+            .expect("pull fire answers");
+        assert_eq!(verdict, None, "pull replacement counts as ran");
+
+        // The earlier inline fire's waiter dropped cleanly when removed.
+        assert_eq!(inline_run.await.unwrap().unwrap(), None);
+
+        {
+            let core = core.lock().unwrap();
+            assert!(
+                core.steering
+                    .iter()
+                    .chain(core.follow_up.iter())
+                    .all(|item| item.queue_key.as_deref() != Some(queue_key.as_str())),
+                "stale inline heartbeat:<id> row must be removed from both lanes"
+            );
+            let expected_lane = if matches!(pull_mode, DeliveryMode::FollowUp) {
+                &core.follow_up
+            } else {
+                &core.steering
+            };
+            let other_lane = if matches!(pull_mode, DeliveryMode::FollowUp) {
+                &core.steering
+            } else {
+                &core.follow_up
+            };
+            assert_eq!(expected_lane.len(), 1, "only the pull wake row remains");
+            assert!(other_lane.is_empty(), "other lane must be empty");
+            assert!(
+                expected_lane[0].custom_message.as_ref().is_some_and(|row| {
+                    row.get("customType").and_then(serde_json::Value::as_str)
+                        == Some("inbox_notice")
+                }),
+                "remaining row must be the pull inbox_notice wake row: {:?}",
+                expected_lane[0].custom_message
+            );
+        }
+
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].text.contains("replacement pull fire"));
+        assert!(!messages[0].text.contains("first inline fire"));
+    }
 }

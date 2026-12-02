@@ -170,6 +170,14 @@ impl QueueHooks {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retain(|message| withdrawn.iter().all(|gone| gone.id != message.id));
             }
+            // Remove any older direct inline fire (`heartbeat:<id>`) waiting on
+            // either lane under this admission lock so switching Inline -> Pull
+            // replaces the queued fire instead of executing both.
+            let queue_key = format!("heartbeat:{}", live.id);
+            core.steering
+                .retain(|item| item.queue_key.as_deref() != Some(queue_key.as_str()));
+            core.follow_up
+                .retain(|item| item.queue_key.as_deref() != Some(queue_key.as_str()));
             // TS cron fires resume the suspension before admission
             // (`resumeIfIdle: true`): a fire on a post-abort/post-compact
             // session is a resume site (the runner refuses suspended lanes).

@@ -75,7 +75,6 @@ _BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
 _BASH_AWAIT_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_S"
 _COMPLETION_NOTICE_OUTPUT_WIRE_CAP = 128 * 1024
 _yield_override_seconds: float | None = None
-_active_subagent_count = 0
 _active_subagent_ids: set[str] = set()
 _active_subagent_lock = threading.Lock()
 
@@ -102,28 +101,30 @@ def _set_yield_override_seconds(seconds: float | None) -> None:
     _yield_override_seconds = float(seconds)
 
 
+def _active_subagent_count() -> int:
+    """Return the current number of tracked active child subagents."""
+    with _active_subagent_lock:
+        return len(_active_subagent_ids)
+
+
 def _set_active_subagent_count(count: int) -> None:
-    """Record the latest known count of active child subagents."""
-    global _active_subagent_count
+    """Set tracked active subagents to `count` synthetic ids (for tests and load simulation)."""
+    target = max(0, int(count))
     with _active_subagent_lock:
         _active_subagent_ids.clear()
-        _active_subagent_count = max(0, int(count))
+        _active_subagent_ids.update(f"__synthetic_subagent_{i}" for i in range(target))
 
 
 def _mark_subagent_active(child_id: str) -> None:
     """Track a spawned or running direct child subagent by id."""
-    global _active_subagent_count
     with _active_subagent_lock:
         _active_subagent_ids.add(child_id)
-        _active_subagent_count = len(_active_subagent_ids)
 
 
 def _mark_subagent_inactive(child_id: str) -> None:
     """Stop tracking a settled or deleted direct child subagent by id."""
-    global _active_subagent_count
     with _active_subagent_lock:
         _active_subagent_ids.discard(child_id)
-        _active_subagent_count = len(_active_subagent_ids)
 
 
 def _sync_active_subagents(
@@ -133,7 +134,6 @@ def _sync_active_subagents(
     full_snapshot: bool = False,
 ) -> None:
     """Reconcile tracked active subagent ids from a full or targeted snapshot."""
-    global _active_subagent_count
     with _active_subagent_lock:
         if full_snapshot:
             _active_subagent_ids.clear()
@@ -141,7 +141,6 @@ def _sync_active_subagents(
         else:
             _active_subagent_ids.update(active_ids)
             _active_subagent_ids.difference_update(settled_ids)
-        _active_subagent_count = len(_active_subagent_ids)
 
 
 def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
@@ -155,7 +154,7 @@ def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
                 running_ids.add(id(handle))
         other_running_bash = len(running_ids)
     with _active_subagent_lock:
-        subagents = _active_subagent_count
+        subagents = len(_active_subagent_ids)
     return other_running_bash + subagents
 
 

@@ -17,7 +17,6 @@ from .bash import (
     persistent_shells,
     _mark_subagent_active,
     _mark_subagent_inactive,
-    _set_active_subagent_count,
     _set_completion_notices_wired,
     _set_yield_override_seconds,
     _sync_active_subagents,
@@ -623,6 +622,17 @@ async def progress_note(message: str) -> RLMProgressNoteResult:
 
 # Display MIME the host collects into the cell card: one per message a read returned.
 _INBOX_MESSAGE_MIME = "application/vnd.prime-agent.inbox-message+json"
+_TERMINAL_CHILD_INBOX_CLASSES = frozenset({"child-exited", "child-failed"})
+
+
+def _settled_child_id_from_inbox_message(message: RLMInboxMessage) -> str | None:
+    if message.inbox_class not in _TERMINAL_CHILD_INBOX_CLASSES:
+        return None
+    for key in ("childId", "rlm_child_id", "child_id"):
+        child_id = message.meta.get(key)
+        if isinstance(child_id, str) and child_id:
+            return child_id
+    return None
 
 
 def _inbox_message_from_payload(payload: Any) -> RLMInboxMessage:
@@ -703,6 +713,13 @@ async def inbox_read(
     if not isinstance(messages, list):
         raise RuntimeError("rlm.inbox.read returned an invalid messages list")
     read = [_inbox_message_from_payload(entry) for entry in messages]
+    settled_ids = [
+        child_id
+        for message in read
+        if (child_id := _settled_child_id_from_inbox_message(message)) is not None
+    ]
+    if settled_ids:
+        _sync_active_subagents((), settled_ids=settled_ids, full_snapshot=False)
     for entry in messages:
         emit({_INBOX_MESSAGE_MIME: entry})
     return read
