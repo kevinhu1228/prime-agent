@@ -1088,6 +1088,21 @@ class BashHandle:
         assert self._result is not None
         return self._result
 
+    async def _terminate_owned_on_cancel(self) -> None:
+        # Signal synchronously first: even if the cleanup awaits below are
+        # re-cancelled, TERM is already delivered and the escalation timer
+        # armed. The confirm wait runs as a shielded task so repeated
+        # cancels of this task cannot skip it (they re-raise into awaits
+        # inside this except block); the loop re-awaits until it finishes
+        # (the confirm coroutine itself is bounded).
+        self.kill(grace=_CANCEL_TERM_GRACE)
+        confirm = asyncio.ensure_future(self._confirm_group_exit())
+        while not confirm.done():
+            try:
+                await asyncio.shield(confirm)
+            except asyncio.CancelledError:
+                continue
+
     async def _wait_owned(self) -> BashResult:
         # One-shot `await bash(cmd)` owns the process: a cancelled await (e.g.
         # a kernel interrupt) must not leave the command running. TERM, bounded
@@ -1096,19 +1111,7 @@ class BashHandle:
         try:
             return await self._wait()
         except asyncio.CancelledError:
-            # Signal synchronously first: even if the cleanup awaits below are
-            # re-cancelled, TERM is already delivered and the escalation timer
-            # armed. The confirm wait runs as a shielded task so repeated
-            # cancels of this task cannot skip it (they re-raise into awaits
-            # inside this except block); the loop re-awaits until it finishes
-            # (the confirm coroutine itself is bounded).
-            self.kill(grace=_CANCEL_TERM_GRACE)
-            confirm = asyncio.ensure_future(self._confirm_group_exit())
-            while not confirm.done():
-                try:
-                    await asyncio.shield(confirm)
-                except asyncio.CancelledError:
-                    continue
+            await self._terminate_owned_on_cancel()
             raise
 
     async def _confirm_group_exit(self) -> None:
@@ -1225,18 +1228,24 @@ class BashHandle:
         except RuntimeError:
             current_task = None
         creating_cell_waited = _creating_cell_waits_for(self._creating_cell_task, current_task)
-        bound = (
-            (yield from _effective_yield_after_seconds(exclude=self).__await__())
-            if _completion_notices_wired and self._result is None
-            else None
-        )
         owned = not self._released
-        wait = self._wait_owned() if owned else self._wait()
         self._released = True
         completed = False
         degraded = False
         self._begin_await()
         try:
+            if _completion_notices_wired and self._result is None:
+                try:
+                    bound: float | None = yield from _effective_yield_after_seconds(
+                        exclude=self
+                    ).__await__()
+                except asyncio.CancelledError:
+                    if owned:
+                        yield from self._terminate_owned_on_cancel().__await__()
+                    raise
+            else:
+                bound = None
+            wait = self._wait_owned() if owned else self._wait()
             result = yield from _bounded_wait(wait, bound).__await__()
             if result is None:
                 degraded = True

@@ -843,19 +843,10 @@ impl Default for InboxRoutingConfig {
     }
 }
 
-/// Delivery route chosen for a single machine-generated notice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InboxDeliveryRoute {
-    /// Deliver the notice inline directly (short verbatim, long head+tail+lookup).
-    Inline,
-    /// Buffer in the durable pull-mode inbox and emit one coalesced wake notice.
-    Pull,
-}
-
-/// Per-session sliding-window router choosing inline delivery under quiet /
-/// small-family conditions (`< swarm_agent_threshold` active agents and low
-/// arrival rate) and pull-mode coalesced inbox delivery under large swarms or
-/// rapid bursts.
+/// Per-session sliding-window router choosing whether an inbox wake row may
+/// inline 1-2 items under quiet / small-family conditions
+/// (`< swarm_agent_threshold` active agents and low arrival rate) or stay
+/// summary-only pull-mode under large swarms or rapid bursts.
 #[derive(Debug, Default)]
 pub struct InboxRouter {
     recent_arrivals_ms: Mutex<VecDeque<u64>>,
@@ -909,35 +900,6 @@ impl InboxRouter {
             window.len()
         };
         recent_count < config.burst_threshold.max(1)
-    }
-
-    /// Decide whether a notice arriving at `now_ms` should deliver inline or
-    /// route into the pull-mode inbox.
-    #[must_use]
-    pub fn decide(
-        &self,
-        now_ms: u64,
-        active_agents: usize,
-        pending_inbox_count: usize,
-        config: &InboxRoutingConfig,
-    ) -> InboxDeliveryRoute {
-        let recent_count = self.record_arrival(now_ms, config.burst_window_ms);
-        if !config.enabled || config.mode == crate::settings::types::AgentInboxMode::Inline {
-            return InboxDeliveryRoute::Inline;
-        }
-        if config.mode == crate::settings::types::AgentInboxMode::Pull {
-            return InboxDeliveryRoute::Pull;
-        }
-        if active_agents >= config.swarm_agent_threshold {
-            return InboxDeliveryRoute::Pull;
-        }
-        if recent_count >= config.burst_threshold.max(1) {
-            return InboxDeliveryRoute::Pull;
-        }
-        if pending_inbox_count > 0 {
-            return InboxDeliveryRoute::Pull;
-        }
-        InboxDeliveryRoute::Inline
     }
 }
 
@@ -2170,58 +2132,46 @@ mod tests {
         let router = InboxRouter::default();
         let cfg = InboxRoutingConfig::default();
 
-        // Low volume & small family (< 16 active agents): inline delivery.
-        assert_eq!(router.decide(1_000, 0, 0, &cfg), InboxDeliveryRoute::Inline);
-        assert_eq!(router.decide(2_000, 4, 0, &cfg), InboxDeliveryRoute::Inline);
-        assert_eq!(
-            router.decide(3_000, 15, 0, &cfg),
-            InboxDeliveryRoute::Inline
-        );
+        // Low volume & small family (< 16 active agents): inline wake rows allowed.
+        assert_eq!(router.record_arrival(1_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(1_000, 0, &cfg));
+        assert_eq!(router.record_arrival(2_000, cfg.burst_window_ms), 2);
+        assert!(router.allow_inline(2_000, 4, &cfg));
+        assert_eq!(router.record_arrival(3_000, cfg.burst_window_ms), 3);
+        assert!(router.allow_inline(3_000, 15, &cfg));
 
         // 4th arrival inside the 5s window triggers pull-mode burst routing.
-        assert_eq!(router.decide(4_000, 2, 0, &cfg), InboxDeliveryRoute::Pull);
+        assert_eq!(router.record_arrival(4_000, cfg.burst_window_ms), 4);
+        assert!(!router.allow_inline(4_000, 2, &cfg));
 
-        // Once the burst window expires and inbox is empty, returns to inline.
-        assert_eq!(
-            router.decide(20_000, 2, 0, &cfg),
-            InboxDeliveryRoute::Inline
-        );
+        // Once the burst window expires, inline wake rows resume without mutating state.
+        assert!(router.allow_inline(20_000, 2, &cfg));
+        assert_eq!(router.record_arrival(20_000, cfg.burst_window_ms), 1);
+        assert!(router.allow_inline(20_000, 2, &cfg));
 
         // Large swarm (>= 16 active agents) routes directly to pull-mode.
-        assert_eq!(router.decide(30_000, 16, 0, &cfg), InboxDeliveryRoute::Pull);
-
-        // Unread pull-mode backlog keeps routing to pull until drained.
-        assert_eq!(router.decide(40_000, 0, 2, &cfg), InboxDeliveryRoute::Pull);
+        assert!(!router.allow_inline(30_000, 16, &cfg));
 
         // Kill switch (`enabled: false`) forces inline even for large swarms.
         let disabled = InboxRoutingConfig {
             enabled: false,
             ..cfg
         };
-        assert_eq!(
-            router.decide(50_000, 32, 5, &disabled),
-            InboxDeliveryRoute::Inline
-        );
+        assert!(router.allow_inline(50_000, 32, &disabled));
 
         // Explicit `mode: Pull` forces pull even when completely quiet.
         let forced_pull = InboxRoutingConfig {
             mode: crate::settings::types::AgentInboxMode::Pull,
             ..cfg
         };
-        assert_eq!(
-            router.decide(60_000, 0, 0, &forced_pull),
-            InboxDeliveryRoute::Pull
-        );
+        assert!(!router.allow_inline(60_000, 0, &forced_pull));
 
         // Explicit `mode: Inline` forces inline even under swarm load.
         let forced_inline = InboxRoutingConfig {
             mode: crate::settings::types::AgentInboxMode::Inline,
             ..cfg
         };
-        assert_eq!(
-            router.decide(70_000, 32, 5, &forced_inline),
-            InboxDeliveryRoute::Inline
-        );
+        assert!(router.allow_inline(70_000, 32, &forced_inline));
     }
 
     #[test]

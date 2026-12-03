@@ -152,7 +152,18 @@ impl SessionCore {
             item.queue_key.as_deref() == Some(super::INBOX_ARRIVAL_QUEUE_KEY)
                 || (item.queue_key.is_none()
                     && item.admission_id.is_none()
-                    && item.custom_message.is_some())
+                    && item.agent_message.is_none()
+                    && matches!(
+                        item.custom_message
+                            .as_ref()
+                            .and_then(|msg| msg.get("customType"))
+                            .and_then(serde_json::Value::as_str),
+                        Some(
+                            pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+                                | pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE
+                                | pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                        )
+                    ))
         };
         if !holdable(first) || !queued.all(holdable) {
             return None;

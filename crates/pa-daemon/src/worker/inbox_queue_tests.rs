@@ -3333,3 +3333,135 @@ async fn inline_agent_message_delivery_rejects_closed_or_shutting_down_session_u
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn inline_mode_wake_hold_flushes_for_peer_messages_child_notices_and_unheld_kernel_notices() {
+    let (worker, _inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline", "successHoldMs": 30_000, "idleDebounceMs": 300 }
+    })));
+
+    // Helper: reset queue to idle with one held successful inline bash notice.
+    let seed_held_bash = || {
+        let start = tokio::time::Instant::now();
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.clear();
+            core.follow_up.clear();
+            core.busy = false;
+            core.inbox_wake_due = None;
+        }
+        let notice =
+            pa_core::session_engine::bash_notices::KernelNotice::bash_completion(77, "true", 0);
+        admit_kernel_notice_with_wake_delay(
+            &worker.recovery,
+            &worker.core,
+            &worker.work_notify,
+            notice,
+            Some(Duration::from_secs(30)),
+            || false,
+        );
+        assert_eq!(
+            worker
+                .core
+                .lock()
+                .unwrap()
+                .inbox_wake_hold(tokio::time::Instant::now()),
+            Some(start + Duration::from_secs(30)),
+            "held inline bash success must arm the 30s wake hold"
+        );
+        start
+    };
+
+    // 1. A direct peer agent_message flushes the wake hold immediately.
+    seed_held_bash();
+    assert!(deliver_agent_message(&worker, "peer ping").await.success);
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "direct peer agent_message must flush an inline bash success hold"
+    );
+
+    // 2. A child terminal notice (custom_message without queue_key) flushes the hold.
+    seed_held_bash();
+    let nonce = crate::child_status_notices::mint();
+    let child_wire = json!({
+        "role": "custom",
+        "customType": pa_types::inbox_notice::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+        "content": "child finished",
+        "display": true,
+        "details": { "sessionName": "worker-1" },
+        "timestamp": 1
+    });
+    let follow_up_resp = worker
+        .dispatch(
+            "follow_up",
+            &json!({
+                "message": "child finished",
+                "customMessage": child_wire,
+                "rlmNoticeNonce": nonce,
+            }),
+        )
+        .await;
+    assert!(follow_up_resp.success);
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "inline child status notice must flush an inline bash success hold"
+    );
+
+    // 3. An unheld kernel notice (`wake_delay: None`, e.g. rich cell completion
+    // or kill-switch flip) clears the wake hold immediately.
+    seed_held_bash();
+    let unheld =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(78, "false", 1);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        unheld,
+        None,
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "unheld kernel notice must clear a pending inline bash success hold"
+    );
+
+    // 4. A second held inline kernel notice (failed bash, 300ms debounce) keeps
+    // the hold active and tightens its due time to 300ms.
+    let start = seed_held_bash();
+    let failed =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(79, "false", 1);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        failed,
+        Some(Duration::from_millis(300)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        Some(start + Duration::from_millis(300)),
+        "second held kernel notice must tighten the inline wake hold to its shorter delay"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

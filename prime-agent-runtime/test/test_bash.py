@@ -1695,6 +1695,80 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
                 handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
             self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
 
+    async def test_cancelled_direct_await_during_yield_window_query_kills_group(self):
+        # When completion notices are wired, cancelling `await bash(cmd)` while
+        # `_effective_yield_after_seconds()` is awaiting the host-count reply
+        # must still kill and confirm death of the owned process group; a
+        # released background handle cancelled at the same point must survive.
+        self._wire_notices()
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "marker")
+            pids: list[int] = []
+            original_init = bash_module.BashHandle.__init__
+
+            def capturing_init(handle_self, command, *args, **kwargs):
+                original_init(handle_self, command, *args, **kwargs)
+                pids.append(handle_self._pid)
+
+            query_entered = asyncio.Event()
+
+            async def blocking_host_query() -> int:
+                query_entered.set()
+                await asyncio.sleep(10)
+                return 0
+
+            async def run_oneshot():
+                await bash(f"sleep 1.0 && touch {marker}")
+
+            with (
+                mock.patch.object(bash_module.BashHandle, "__init__", capturing_init),
+                mock.patch.object(
+                    bash_module,
+                    "_query_host_active_subagent_count",
+                    side_effect=blocking_host_query,
+                ),
+            ):
+                task = asyncio.ensure_future(run_oneshot())
+                await asyncio.wait_for(query_entered.wait(), timeout=5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            if bash_module._IS_POSIX:
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(pids[0], 0)
+            await asyncio.sleep(1.1)
+            self.assertFalse(os.path.exists(marker))
+
+        # Released background handle cancelled during the host query stays alive.
+        bg_entered = asyncio.Event()
+
+        async def blocking_bg_query() -> int:
+            bg_entered.set()
+            await asyncio.sleep(10)
+            return 0
+
+        bg = bash("sleep 30")
+        self.assertTrue(bg.running)  # mark as released background handle
+        try:
+            with mock.patch.object(
+                bash_module,
+                "_query_host_active_subagent_count",
+                side_effect=blocking_bg_query,
+            ):
+                async def wait_bg():
+                    await bg
+
+                bg_task = asyncio.ensure_future(wait_bg())
+                await asyncio.wait_for(bg_entered.wait(), timeout=5)
+                bg_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await bg_task
+            if bash_module._IS_POSIX:
+                os.killpg(bg._pid, 0)  # still alive
+        finally:
+            bg.kill(signal.SIGKILL)
+            await asyncio.wait_for(bg, timeout=5)
+
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout

@@ -574,6 +574,8 @@ pub(crate) fn admit_kernel_notice_with_wake_delay(
             Some(earlier) if had_queued => earlier.min(due),
             _ => due,
         });
+    } else {
+        core_guard.inbox_wake_due = None;
     }
     {
         core_guard.steering.push_back(QueuedItem {

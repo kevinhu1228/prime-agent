@@ -1052,3 +1052,197 @@ async fn pull_routed_heartbeat_replaces_waiting_inline_fire() {
         assert!(!messages[0].text.contains("first inline fire"));
     }
 }
+
+#[tokio::test]
+async fn inline_routed_heartbeat_withdraws_waiting_pull_fire() {
+    for with_other_inbox_message in [false, true] {
+        let dir =
+            std::env::temp_dir().join(format!("pa-sched-pull-to-inline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = write_active_session(&dir);
+        let core = Arc::new(std::sync::Mutex::new(
+            crate::worker::SessionCore::test_core(None, "/w".to_string()),
+        ));
+        let (engine, engine_dir) = crate::agent_engine::tests::faux_engine_with_settings(
+            &serde_json::json!({ "responses": ["ack"] }),
+            0,
+        );
+        let inbox = Arc::new(pa_core::session_engine::inbox::SessionInbox::open(Some(
+            engine_dir.path(),
+        )));
+        engine.set_inbox(Arc::clone(&inbox));
+        let work_notify = Arc::new(crate::worker::WorkNotify::new(Arc::default()));
+        let scheduled = Arc::new(ScheduledJobs::new(
+            Arc::clone(&core),
+            Arc::clone(&work_notify),
+            Arc::new(crate::user_bash::UserBash::new()),
+            Arc::new(crate::worker::EventPump::new()),
+            Arc::new(std::sync::Mutex::new(None)),
+        ));
+        let agent_dir = engine_dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "agentInbox": { "mode": "pull" } }).to_string(),
+        )
+        .unwrap();
+        let arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
+        scheduled.set_inbox_seam(
+            std::sync::Arc::downgrade(&engine),
+            arrivals.clone(),
+            agent_dir.clone(),
+        );
+
+        let job = claimed_heartbeat(
+            scheduled.store(),
+            &session,
+            "first pull fire",
+            DeliveryMode::Steer,
+        );
+        let queue_key = format!("heartbeat:{}", job.id);
+
+        // Simulate a busy turn so the pull-routed fire parks in the inbox + wake row.
+        core.lock().unwrap().busy = true;
+        if with_other_inbox_message {
+            let notice = pa_core::session_engine::inbox::InboxNotice {
+                class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                sender: Some("peer".to_string()),
+                text: "unrelated peer message".to_string(),
+                meta: serde_json::json!({}),
+            };
+            crate::worker::admit_inbox_notice(
+                &Arc::new(std::sync::Mutex::new(None)),
+                &core,
+                &work_notify,
+                &inbox,
+                &arrivals,
+                notice,
+                crate::worker::Lane::Steering,
+                || false,
+                Some(engine.as_ref()),
+            )
+            .expect("seed unrelated inbox message");
+        }
+
+        let first_verdict = AgentCronSchedulerHooks::run_job(&*scheduled.hooks, &job)
+            .await
+            .expect("initial pull fire answers");
+        assert_eq!(first_verdict, None);
+        assert_eq!(
+            inbox.count().0,
+            if with_other_inbox_message { 2 } else { 1 }
+        );
+        assert!(
+            core.lock().unwrap().steering.iter().any(|item| {
+                item.queue_key.as_deref() == Some(crate::worker::INBOX_ARRIVAL_QUEUE_KEY)
+            }),
+            "pull fire must leave an inbox:arrival wake row"
+        );
+
+        // Switch routing to explicit Inline and update the heartbeat prompt.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "agentInbox": { "mode": "inline" } }).to_string(),
+        )
+        .unwrap();
+        let updated_job = scheduled
+            .store()
+            .update_rlm_heartbeat(
+                &session.0,
+                &job.id,
+                &pa_core::cron::store::RlmHeartbeatUpdate {
+                    prompt: Some("replacement inline fire".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("rewrite lands");
+
+        let hooks = Arc::clone(&scheduled.hooks);
+        let inline_run =
+            tokio::spawn(
+                async move { AgentCronSchedulerHooks::run_job(&*hooks, &updated_job).await },
+            );
+
+        // Wait until the inline heartbeat row parks on steering.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notified = work_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let core = core.lock().unwrap();
+                    let parked = core
+                        .steering
+                        .iter()
+                        .any(|item| item.queue_key.as_deref() == Some(queue_key.as_str()));
+                    if parked {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("replacement inline fire parked");
+
+        // Verify the stale pull inbox entry was withdrawn and wake rows refreshed.
+        let remaining_inbox = inbox.drain();
+        if with_other_inbox_message {
+            assert_eq!(
+                remaining_inbox.len(),
+                1,
+                "unrelated inbox message must survive heartbeat withdrawal"
+            );
+            assert!(remaining_inbox[0].text.contains("unrelated peer message"));
+        } else {
+            assert!(
+                remaining_inbox.is_empty(),
+                "withdrawn pull heartbeat must leave inbox empty: {remaining_inbox:?}"
+            );
+        }
+
+        {
+            let mut core = core.lock().unwrap();
+            let arrival_rows: Vec<_> = core
+                .steering
+                .iter()
+                .chain(core.follow_up.iter())
+                .filter(|item| {
+                    item.queue_key.as_deref() == Some(crate::worker::INBOX_ARRIVAL_QUEUE_KEY)
+                })
+                .collect();
+            if with_other_inbox_message {
+                assert_eq!(
+                    arrival_rows.len(),
+                    1,
+                    "unrelated inbox message keeps one refreshed arrival wake row"
+                );
+                assert!(
+                    !arrival_rows[0].message.contains("heartbeat"),
+                    "refreshed arrival wake row must no longer mention withdrawn heartbeat: {}",
+                    arrival_rows[0].message
+                );
+            } else {
+                assert!(
+                    arrival_rows.is_empty(),
+                    "retracted pull heartbeat must remove the stale inbox:arrival wake row"
+                );
+            }
+
+            let inline_rows: Vec<_> = core
+                .steering
+                .iter()
+                .filter(|item| item.queue_key.as_deref() == Some(queue_key.as_str()))
+                .collect();
+            assert_eq!(inline_rows.len(), 1);
+            assert!(inline_rows[0].message.contains("replacement inline fire"));
+            assert!(!inline_rows[0].message.contains("first pull fire"));
+
+            // Release the parked inline waiter so `inline_run` finishes cleanly.
+            core.steering.clear();
+        }
+        assert_eq!(inline_run.await.unwrap().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
