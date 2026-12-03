@@ -570,10 +570,11 @@ pub(crate) fn admit_kernel_notice_with_wake_delay(
     if let Some(delay) = wake_delay {
         let had_queued = !core_guard.steering.is_empty() || !core_guard.follow_up.is_empty();
         let due = tokio::time::Instant::now() + delay;
-        core_guard.inbox_wake_due = Some(match core_guard.inbox_wake_due {
-            Some(earlier) if had_queued => earlier.min(due),
-            _ => due,
-        });
+        core_guard.inbox_wake_due = match (had_queued, core_guard.inbox_wake_due) {
+            (true, Some(earlier)) => Some(earlier.min(due)),
+            (true, None) => None,
+            (false, _) => Some(due),
+        };
     } else {
         core_guard.inbox_wake_due = None;
     }
@@ -746,12 +747,15 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             arrivals.clear();
         }
         // Rules 2 and 4: the row's due time is the earliest of its
-        // arrivals' own, so a waking arrival flushes held successes.
+        // arrivals' own, so a waking arrival flushes held successes, and an
+        // already-queued immediate item is never re-armed with a fresh hold.
+        let had_queued = !core_guard.steering.is_empty() || !core_guard.follow_up.is_empty();
         let due = tokio::time::Instant::now() + wake_delay;
-        core_guard.inbox_wake_due = Some(match core_guard.inbox_wake_due {
-            Some(earlier) if coalescing => earlier.min(due),
-            _ => due,
-        });
+        core_guard.inbox_wake_due = match (had_queued, core_guard.inbox_wake_due) {
+            (true, Some(earlier)) => Some(earlier.min(due)),
+            (true, None) => None,
+            (false, _) => Some(due),
+        };
         arrivals.push(message);
         // The wake eligibility and the cell-delivery bit, derived once at
         // the row render: only a batch that contains something besides

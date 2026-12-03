@@ -153,17 +153,17 @@ impl SessionCore {
                 || (item.queue_key.is_none()
                     && item.admission_id.is_none()
                     && item.agent_message.is_none()
-                    && matches!(
-                        item.custom_message
-                            .as_ref()
-                            .and_then(|msg| msg.get("customType"))
-                            .and_then(serde_json::Value::as_str),
-                        Some(
-                            pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
-                                | pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE
-                                | pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
-                        )
-                    ))
+                    && item.custom_message.as_ref().is_some_and(|msg| {
+                        msg.get("content").is_some_and(serde_json::Value::is_string)
+                            && matches!(
+                                msg.get("customType").and_then(serde_json::Value::as_str),
+                                Some(
+                                    pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+                                        | pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE
+                                        | pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                                )
+                            )
+                    }))
         };
         if !holdable(first) || !queued.all(holdable) {
             return None;

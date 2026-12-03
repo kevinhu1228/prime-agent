@@ -3418,7 +3418,8 @@ async fn inline_mode_wake_hold_flushes_for_peer_messages_child_notices_and_unhel
     );
 
     // 3. An unheld kernel notice (`wake_delay: None`, e.g. rich cell completion
-    // or kill-switch flip) clears the wake hold immediately.
+    // or kill-switch flip) clears the wake hold immediately, and a later
+    // delayed bash completion must not re-arm the hold while it waits queued.
     seed_held_bash();
     let unheld =
         pa_core::session_engine::bash_notices::KernelNotice::bash_completion(78, "false", 1);
@@ -3438,6 +3439,80 @@ async fn inline_mode_wake_hold_flushes_for_peer_messages_child_notices_and_unhel
             .inbox_wake_hold(tokio::time::Instant::now()),
         None,
         "unheld kernel notice must clear a pending inline bash success hold"
+    );
+    let follow_on_success =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(80, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        follow_on_success,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "delayed notice arriving behind an already-immediate queued notice must not re-arm hold"
+    );
+
+    // 3b. Rich block cell completions (`UserContent::Blocks`) are never holdable
+    // even when followed by a delayed notice.
+    {
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+        core.follow_up.clear();
+        core.busy = false;
+        core.inbox_wake_due = None;
+    }
+    let rich_cell = pa_core::session_engine::bash_notices::KernelNotice {
+        row: pa_types::session::CustomMessage {
+            custom_type: pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                .to_string(),
+            content: pa_types::ai::UserContent::Blocks(vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: "rich cell output".to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::new(),
+                },
+            )]),
+            display: true,
+            details: Some(json!({ "cellId": "cell-rich" })),
+            timestamp: 1,
+            rest: serde_json::Map::new(),
+        },
+        preview_label: "Background cell completed",
+    };
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        rich_cell,
+        None,
+        || false,
+    );
+    let late_success =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(81, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        late_success,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        None,
+        "rich block cell completion must stay immediately deliverable"
     );
 
     // 4. A second held inline kernel notice (failed bash, 300ms debounce) keeps
