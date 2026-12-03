@@ -428,7 +428,7 @@ async fn detached_cell_media_reaches_the_provider_boundary() {
         {
             "type": "text",
             "text": format!(
-                "[cell-done id:{cell_id} status:ok duration:{}.{:01}s]\n\nmedia ready",
+                "<harness_notice kind=\"cell_completed\" id=\"{cell_id}\" status=\"ok\" duration=\"{}.{:01}s\">\nmedia ready\n</harness_notice>",
                 outcome.result.duration_ms / 1_000,
                 (outcome.result.duration_ms % 1_000) / 100,
             ),

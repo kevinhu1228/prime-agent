@@ -143,12 +143,18 @@ impl SessionCore {
         &self,
         now: tokio::time::Instant,
     ) -> Option<tokio::time::Instant> {
+        if self.run_cut_at_tool_boundary {
+            return None;
+        }
         let mut queued = self.steering.iter().chain(self.follow_up.iter());
-        let only_the_arrival_row = matches!(
-            (queued.next(), queued.next()),
-            (Some(item), None) if item.queue_key.as_deref() == Some(super::INBOX_ARRIVAL_QUEUE_KEY)
-        );
-        if !only_the_arrival_row || self.run_cut_at_tool_boundary {
+        let first = queued.next()?;
+        let holdable = |item: &QueuedItem| {
+            item.queue_key.as_deref() == Some(super::INBOX_ARRIVAL_QUEUE_KEY)
+                || (item.queue_key.is_none()
+                    && item.admission_id.is_none()
+                    && item.custom_message.is_some())
+        };
+        if !holdable(first) || !queued.all(holdable) {
             return None;
         }
         self.inbox_wake_due.filter(|due| *due > now)

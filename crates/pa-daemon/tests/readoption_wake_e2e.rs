@@ -418,23 +418,36 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
     });
 
     // THE ASSERT: the detached command finishes after the re-adoption and its
-    // completion notice WAKES the idle session directly inline at low volume,
-    // and the woken turn runs to its reply.
+    // completion notice WAKES the idle session — the message lands in the
+    // durable inbox, its short steering notice wakes, and the woken turn
+    // runs to its reply.
     let messages = wait_until(Duration::from_mins(1), || {
         let messages = client.messages(&active_id);
-        (messages.contains(r#"kind=\"bash_completed\""#)
-            && messages.contains("RW_WAKE_DONE")
+        (messages.contains("1 new message (bash-done)")
             && messages.contains("woken by the bash-done notice"))
         .then_some(messages)
     });
     assert!(
-        messages.contains(r#"<harness_notice kind=\"bash_completed\""#),
-        "the inline bash completion notice never landed: {messages}"
+        messages.contains(r#"<harness_notice kind=\"inbox\""#),
+        "the inbox arrival notice never landed: {messages}"
+    );
+    let journal = session_file
+        .parent()
+        .and_then(Path::parent)
+        .expect("session file grandparent")
+        .join("session-artifacts")
+        .join(&session_id)
+        .join("inbox.jsonl");
+    let inbox = std::fs::read_to_string(&journal)
+        .unwrap_or_else(|error| panic!("read {}: {error}", journal.display()));
+    assert!(
+        inbox.contains("RW_WAKE_DONE"),
+        "the completion message never journaled: {inbox}"
     );
     let file = std::fs::read_to_string(&session_file).expect("session file");
     assert!(
-        file.contains("async_bash_completion"),
-        "low-volume bash completion delivers inline directly"
+        !file.contains("async_bash_completion"),
+        "no full notice row steers while the inbox is enabled"
     );
 
     // Teardown: stop the session through the live supervisor so the worker (and

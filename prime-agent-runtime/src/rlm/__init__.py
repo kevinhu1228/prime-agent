@@ -9,18 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .bash import (
-    BashHandle,
-    BashResult,
-    BashSnapshot,
-    bash,
-    persistent_shells,
-    _mark_subagent_active,
-    _mark_subagent_inactive,
-    _set_completion_notices_wired,
-    _set_yield_override_seconds,
-    _sync_active_subagents,
-)
+from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
 from .factory import (
     FACTORY_HELP,
     FactoryEmitError,
@@ -327,9 +316,7 @@ async def _spawn(
         kwargs["kind"] = kind
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
-    handle = _spawn_handle_from_payload(payload)
-    _mark_subagent_active(handle.rlm_child_id)
-    return handle
+    return _spawn_handle_from_payload(payload)
 
 
 def _model_from_payload(payload: Any) -> RLMModel:
@@ -472,12 +459,7 @@ async def list_subagents() -> list[RLMSubagent]:
     entries = payload.get("subagents")
     if not isinstance(entries, list):
         raise RuntimeError("rlm.list_subagents returned an invalid subagents registry")
-    subagents = [_subagent_from_payload(entry) for entry in entries]
-    _sync_active_subagents(
-        (row.rlm_child_id for row in subagents if row.status == "running"),
-        full_snapshot=True,
-    )
-    return subagents
+    return [_subagent_from_payload(entry) for entry in entries]
 
 
 def _collect_target_selector(target: Any, what: str = "collect target") -> str:
@@ -579,13 +561,7 @@ async def collect(
     results = payload.get("results")
     if not isinstance(results, list):
         raise RuntimeError("rlm.collect returned an invalid results list")
-    collected = [_child_result_from_payload(entry) for entry in results]
-    _sync_active_subagents(
-        (row.rlm_child_id for row in collected if not row.settled),
-        settled_ids=(row.rlm_child_id for row in collected if row.settled),
-        full_snapshot=not selectors,
-    )
-    return collected
+    return [_child_result_from_payload(entry) for entry in results]
 
 
 RLM_PROGRESS_NOTE_MAX_LENGTH = 512
@@ -622,17 +598,6 @@ async def progress_note(message: str) -> RLMProgressNoteResult:
 
 # Display MIME the host collects into the cell card: one per message a read returned.
 _INBOX_MESSAGE_MIME = "application/vnd.prime-agent.inbox-message+json"
-_TERMINAL_CHILD_INBOX_CLASSES = frozenset({"child-exited", "child-failed"})
-
-
-def _settled_child_id_from_inbox_message(message: RLMInboxMessage) -> str | None:
-    if message.inbox_class not in _TERMINAL_CHILD_INBOX_CLASSES:
-        return None
-    for key in ("childId", "rlm_child_id", "child_id"):
-        child_id = message.meta.get(key)
-        if isinstance(child_id, str) and child_id:
-            return child_id
-    return None
 
 
 def _inbox_message_from_payload(payload: Any) -> RLMInboxMessage:
@@ -713,13 +678,6 @@ async def inbox_read(
     if not isinstance(messages, list):
         raise RuntimeError("rlm.inbox.read returned an invalid messages list")
     read = [_inbox_message_from_payload(entry) for entry in messages]
-    settled_ids = [
-        child_id
-        for message in read
-        if (child_id := _settled_child_id_from_inbox_message(message)) is not None
-    ]
-    if settled_ids:
-        _sync_active_subagents((), settled_ids=settled_ids, full_snapshot=False)
     for entry in messages:
         emit({_INBOX_MESSAGE_MIME: entry})
     return read
@@ -769,9 +727,7 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
             f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}"
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
-    deleted = _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
-    _mark_subagent_inactive(deleted.rlm_child_id)
-    return deleted
+    return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
 
 
 async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:

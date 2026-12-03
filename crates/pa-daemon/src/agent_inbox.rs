@@ -204,40 +204,48 @@ pub(crate) fn routing_config(
     }
 }
 
-/// Decide inline vs pull-mode routing for one incoming notice on `engine`.
-pub(crate) fn route_notice(
+/// Whether incoming notices for `engine` route through the held, coalescing
+/// `SessionInbox` store (`Auto` and `Pull` modes when `agentInbox.enabled` is
+/// true) vs direct lane delivery (explicit `mode: "inline"` or the kill switch
+/// `agentInbox.enabled: false`).
+pub(crate) fn should_use_inbox_store(
     engine: &AgentSessionEngine,
     agent_dir: &Path,
-) -> (
-    pa_core::session_engine::inbox::InboxDeliveryRoute,
-    pa_core::session_engine::inbox::InboxRoutingConfig,
-) {
+) -> (bool, pa_core::session_engine::inbox::InboxRoutingConfig) {
     let config = routing_config(&engine.cwd(), agent_dir);
-    let active_agents = engine.active_agent_count();
-    let pending = engine.inbox().map_or(0, |inbox| inbox.count().0);
-    let now_ms = pa_core::autonomous::now_millis();
-    let route = engine
-        .inbox_router
-        .decide(now_ms, active_agents, pending, &config);
-    (route, config)
+    let use_store = config.enabled && config.mode != pa_core::settings::AgentInboxMode::Inline;
+    (use_store, config)
 }
 
-/// Build an inline lookup hint for a bash completion row (handle pid and/or
-/// persistent output file path).
+/// Record one inbox arrival in `engine.inbox_router` and report whether the
+/// queued wake row may inline 1-2 items (`true` in quiet `Auto` mode; `false`
+/// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
+pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
+    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .record_arrival(now_ms, config.burst_window_ms);
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
+}
+
+/// Read-only check at wake-row delivery: whether the delivered wake row may
+/// inline 1-2 items and auto-mark them read, or must stay summary-only for
+/// `rlm.inbox.read()`.
+pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
+    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
+}
+
+/// Build an inline lookup hint for a bash completion row (handle pid).
 pub(crate) fn bash_lookup_hint(details: Option<&serde_json::Value>) -> Option<String> {
-    let details = details?;
-    let mut parts = Vec::new();
-    if let Some(pid) = details.get("pid").and_then(serde_json::Value::as_u64) {
-        parts.push(format!("inspect handle via handle.output() (pid:{pid})"));
-    }
-    if let Some(path) = details
-        .get("outputPath")
-        .and_then(serde_json::Value::as_str)
-        .filter(|p| !p.is_empty())
-    {
-        parts.push(format!("shell output log at {path}"));
-    }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    let pid = details?.get("pid").and_then(serde_json::Value::as_u64)?;
+    Some(format!("inspect handle via handle.output() (pid:{pid})"))
 }
 
 /// The periodic unread reminder: while the session's inbox stays

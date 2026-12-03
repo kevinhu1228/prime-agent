@@ -381,16 +381,18 @@ fn multi_steer_wake_a_sleeping_cell_and_co_deliver_at_the_early_boundary() {
         "the follow-up delivers behind the batch, never merged: {texts:?}"
     );
 
-    // The backgrounded cell kept running to completion: under default `auto`
-    // routing at low concurrency its `cell_completed` completion lands inline
-    // as a `<harness_notice kind="cell_completed" ...>` custom row (never typed
-    // user input) carrying its printed verdict (`slept one`). Observe over
-    // every delivered row, not only user/assistant ones.
+    // The backgrounded cell kept running to completion: its `cell-done`
+    // completion lands as an inbox arrival wake row (never the steered row's
+    // shape), and its printed verdict rides the same notice. The inbox wake
+    // row delivers as the inbox system's attributed custom row (never typed
+    // user input), so the notice text is observed over every delivered row,
+    // not only the user/assistant ones.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if event_rows(&client.events).iter().any(|(_, text)| {
-            text.contains("<harness_notice kind=\"cell_completed\"") && text.contains("slept one")
-        }) {
+        if event_rows(&client.events)
+            .iter()
+            .any(|(_, text)| text.contains("new message (cell-done)"))
+        {
             break;
         }
         assert!(

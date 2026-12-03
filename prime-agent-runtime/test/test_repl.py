@@ -1318,13 +1318,13 @@ class ReplTest(unittest.TestCase):
         # wake-up) would never fire.
         code = "\n".join(
             [
-                "import rlm",
+                "import os, rlm",
                 "rlm._set_completion_notices_wired(True)",
-                "rlm._set_yield_override_seconds(0.3)",
+                "os.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '300'",
                 "from rlm import bash",
                 "handle = bash('sleep 1.0; printf degraded')",
                 "await handle",
-                "rlm._set_yield_override_seconds(None)",
+                "os.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)",
                 "handle.pid",
             ]
         )
@@ -1344,6 +1344,31 @@ class ReplTest(unittest.TestCase):
         )
         reply_ok(self.repl, request)
 
+    def test_degraded_await_queries_host_active_subagent_count(self):
+        # Without an explicit timeout override, await bash() queries the host's
+        # authoritative active subagent count (rlm.active_subagent_count) instead
+        # of keeping a drifting kernel-side copy.
+        code = "\n".join(
+            [
+                "import rlm",
+                "rlm._set_completion_notices_wired(True)",
+                "from rlm import bash",
+                "handle = bash('sleep 2.5')",
+                "snapshot = await handle",
+                "handle.kill(grace=0.1)",
+                "(snapshot.running, snapshot.duration < 2.2)",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "host-count", "code": code})
+        events: list[dict] = []
+        request = wait_for_host_request(self.repl, events)
+        self.assertEqual(request["data"], {"type": "rlm.active_subagent_count"})
+        self.repl.send(
+            {"type": "host_reply", "id": request["id"], "data": {"status": "ok", "result": {"count": 16}}}
+        )
+        events.extend(self.repl.until_done("host-count"))
+        self.assertEqual(one(events, "result")["text"], "(True, True)")
+
     def test_degraded_await_of_a_persistent_shell_keeps_it_running_to_its_notice(self):
         # The yield window and persistent= compose: the persistent handle's await
         # degrades like any handle's, and the shell (never owned by an await)
@@ -1357,13 +1382,13 @@ class ReplTest(unittest.TestCase):
         repl.ready()
         code = "\n".join(
             [
-                "import rlm",
+                "import os, rlm",
                 "rlm._set_completion_notices_wired(True)",
-                "rlm._set_yield_override_seconds(0.3)",
+                "os.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '300'",
                 "from rlm import bash",
                 "handle = bash('sleep 1.0; printf persisted', persistent=True)",
                 "snapshot = await handle",
-                "rlm._set_yield_override_seconds(None)",
+                "os.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)",
                 "(snapshot.running, snapshot.handle is handle, handle.pid)",
             ]
         )
@@ -2302,7 +2327,7 @@ class ConcurrentCellTest(unittest.TestCase):
     def test_a_cells_degraded_await_writes_its_note_beside_a_newer_cell(self):
         # The note belongs to the calling cell, not the newest running one.
         events: list[dict] = []
-        self.repl.send({"type": "execute", "id": "slow", "code": "import rlm\nrlm._set_completion_notices_wired(True)\nrlm._set_yield_override_seconds(1.0)\nh = rlm.bash('sleep 3')\nprint('started')\nawait h\nrlm._set_yield_override_seconds(None)"})
+        self.repl.send({"type": "execute", "id": "slow", "code": "import os, rlm\nrlm._set_completion_notices_wired(True)\nos.environ['PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS'] = '1000'\nh = rlm.bash('sleep 3')\nprint('started')\nawait h\nos.environ.pop('PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS', None)"})
         self.until_started("slow", events)
         self.repl.send({"type": "execute", "id": "next", "code": "import asyncio\nawait asyncio.sleep(2)"})
         self.until_both_done(events)

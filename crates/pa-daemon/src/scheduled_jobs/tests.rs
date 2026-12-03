@@ -798,7 +798,11 @@ async fn inline_routed_heartbeat_revalidates_live_claim_and_uses_live_job() {
     ));
     let agent_dir = engine_dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
-    // Default `auto` mode routes low-frequency heartbeats inline.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({ "agentInbox": { "mode": "inline" } }).to_string(),
+    )
+    .unwrap();
     scheduled.set_inbox_seam(
         std::sync::Arc::downgrade(&engine),
         pa_core::session_engine::inbox::InboxArrivals::default(),
@@ -923,7 +927,12 @@ async fn pull_routed_heartbeat_replaces_waiting_inline_fire() {
         ));
         let agent_dir = engine_dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        // Start in inline mode (default `auto` routes low-frequency heartbeats inline).
+        // Start in explicit inline mode, then switch to pull/auto.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "agentInbox": { "mode": "inline" } }).to_string(),
+        )
+        .unwrap();
         scheduled.set_inbox_seam(
             std::sync::Arc::downgrade(&engine),
             pa_core::session_engine::inbox::InboxArrivals::default(),

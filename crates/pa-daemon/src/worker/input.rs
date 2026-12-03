@@ -319,8 +319,9 @@ impl Worker {
         let Some(engine) = self.agent_engine.as_ref() else {
             return false;
         };
-        let (route, _) = crate::agent_inbox::route_notice(engine, &self.config.agent_dir);
-        if route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
+        let (use_inbox_store, _) =
+            crate::agent_inbox::should_use_inbox_store(engine, &self.config.agent_dir);
+        if !use_inbox_store {
             return false;
         }
         let Some(fields) = pa_core::session_engine::inbox::child_status_notice_fields(row) else {
@@ -429,21 +430,26 @@ impl Worker {
         } else {
             Lane::Steering
         };
-        // Frequency-based routing: deliver inline when quiet / small family
-        // (< 16 active agents and low burst rate); switch to pull-mode inbox
-        // automatically under bursts or large swarms.
+        // Inbox routing: default `auto` and `pull` route through the held,
+        // coalescing inbox store (quiet `auto` inlines 1-2 items verbatim and
+        // marks them read; swarms/bursts/`pull` keep wake rows summary-only).
+        // Explicit `mode: "inline"` and `agentInbox.enabled: false` deliver the
+        // direct row below verbatim.
         let route_decision = self.agent_engine.as_ref().map(|engine| {
-            let (route, cfg) = crate::agent_inbox::route_notice(engine, &self.config.agent_dir);
-            (std::sync::Arc::clone(engine), route, cfg)
+            let (use_inbox_store, cfg) =
+                crate::agent_inbox::should_use_inbox_store(engine, &self.config.agent_dir);
+            (std::sync::Arc::clone(engine), use_inbox_store, cfg)
         });
-        let inbox_route = route_decision.as_ref().and_then(|(engine, route, _)| {
-            if *route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
-                return None;
-            }
-            engine
-                .inbox()
-                .map(|inbox| (std::sync::Arc::clone(engine), inbox))
-        });
+        let inbox_route = route_decision
+            .as_ref()
+            .and_then(|(engine, use_inbox_store, _)| {
+                if !*use_inbox_store {
+                    return None;
+                }
+                engine
+                    .inbox()
+                    .map(|inbox| (std::sync::Arc::clone(engine), inbox))
+            });
         if route_decision
             .as_ref()
             .is_some_and(|(engine, _, cfg)| cfg.enabled && engine.session_is_closed())
@@ -569,25 +575,13 @@ impl Worker {
             // The queued turn carries the `agent_message` row so the transcript renders
             // the collapsed card, while the row's `content` IS the rendered prompt —
             // the model context stays byte-identical to the plain-prompt delivery.
-            let inline_prompt = if let Some((engine, _, cfg)) =
-                route_decision.as_ref().filter(|(_, _, cfg)| cfg.enabled)
-            {
-                let spill_dir = engine.inline_notice_spill_dir();
-                pa_core::session_engine::inbox::spill_and_format_inline_notice(
-                    &prompt,
-                    cfg.inline_max_chars,
-                    spill_dir.as_deref(),
-                    "agent-message",
-                    None,
-                )
-            } else {
-                prompt
-            };
+            // Agent messages stay verbatim (inline truncation applies only to
+            // machine-generated notices, never child/sibling fan-in reports).
             let custom_message =
                 pa_core::session_engine::agent_messaging::create_agent_session_message_row(
                     &pa_core::session_engine::agent_messaging::AgentSessionMessageRowPayload {
                         id: &id,
-                        prompt: &inline_prompt,
+                        prompt: &prompt,
                         message,
                         from: &sender,
                         from_relationship,
@@ -603,7 +597,7 @@ impl Worker {
                     "{}: {message}",
                     pa_core::session_engine::agent_messaging::AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL
                 )),
-                message: inline_prompt,
+                message: prompt,
                 custom_message: Some(custom_message),
                 // The agent-message marker: `agent_messages_clear` /
                 // `agent_messages_pause` remove exactly these items.

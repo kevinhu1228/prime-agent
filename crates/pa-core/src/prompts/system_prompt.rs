@@ -322,10 +322,20 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
                     .to_string(),
             );
         }
-        lines.push(
-            "`await bash(cmd)` waits up to 30 seconds when concurrency is low (tightening dynamically to 1-10 seconds when multiple background jobs or subagents are active). A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
-                .to_string(),
-        );
+        let bash_wait_lead = match options.settings.get_bash_await_timeout_ms() {
+            Some(ms) if ms % 1_000 == 0 => {
+                let secs = ms / 1_000;
+                let unit = if secs == 1 { "second" } else { "seconds" };
+                format!("`await bash(cmd)` waits up to {secs} {unit} for the command to finish.")
+            }
+            Some(ms) => {
+                format!("`await bash(cmd)` waits up to {ms} ms for the command to finish.")
+            }
+            None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
+        };
+        lines.push(format!(
+            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+        ));
         lines.push(
             if options.daemonless {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."

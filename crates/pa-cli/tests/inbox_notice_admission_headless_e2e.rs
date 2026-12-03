@@ -616,7 +616,11 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
     // Every painted frame, at every detail level: no notice row class and no
     // guttered notice body.
     for frame in &outcome.frames {
-        for hidden in ["\u{2709} Agent inbox", "[inbox", "<harness_notice"] {
+        for hidden in [
+            "\u{2709} Agent inbox",
+            "[inbox",
+            "<harness_notice kind=\"inbox",
+        ] {
             assert!(
                 !frame.contains(hidden),
                 "the inbox notices render no rows ({hidden}): {frame}"

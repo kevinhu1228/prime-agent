@@ -681,11 +681,6 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     let kernel_venv = dir.join("kernel-venv");
     let (url, bodies) = spawn_mock(&NEXT);
     std::fs::write(
-        agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
-    )
-    .expect("write settings.json");
-    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -993,11 +988,6 @@ fn a_read_that_drains_the_inbox_continues_the_run_and_never_wakes_a_stale_notice
     let kernel_venv = dir.join("kernel-venv");
     let url = spawn_mock_with(&NEXT, drain_run_script, RequestBodies::default());
     std::fs::write(
-        agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
-    )
-    .expect("write settings.json");
-    std::fs::write(
         agent_dir.join("models.json"),
         json!({
             "providers": {
@@ -1148,11 +1138,6 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
     let socket = dir.join("daemon.sock");
     let kernel_venv = dir.join("kernel-venv");
     let url = spawn_mock_with(&NEXT_AM, agent_message_script, RequestBodies::default());
-    std::fs::write(
-        agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
-    )
-    .expect("write settings.json");
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -1486,11 +1471,6 @@ fn a_settled_child_lands_its_child_notice_in_the_parent_inbox() {
         child_lifecycle_script,
         RequestBodies::default(),
     );
-    std::fs::write(
-        agent_dir.join("settings.json"),
-        json!({ "agentInbox": { "mode": "pull" } }).to_string(),
-    )
-    .expect("write settings.json");
     std::fs::write(
         agent_dir.join("models.json"),
         json!({

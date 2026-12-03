@@ -1624,46 +1624,39 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             7.5,
         )
         with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "2500"}):
-            self.assertAlmostEqual(bash_module._effective_yield_after_seconds(), 2.5)
+            self.assertAlmostEqual(await bash_module._effective_yield_after_seconds(), 2.5)
 
-        # Live active subagents + other running bash handles drive the effective bound.
-        bash_module._set_active_subagent_count(0)
-        self.addCleanup(bash_module._set_active_subagent_count, 0)
-        self.assertEqual(bash_module._active_subagent_count(), 0)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
+        # Host-reported active subagent count drives the effective bound without
+        # keeping a second kernel-side copy.
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
 
-        bash_module._set_active_subagent_count(4)
-        self.assertEqual(bash_module._active_subagent_count(), 4)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 10.0)
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=4)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 10.0)
 
-        # Marking/unmarking a real subagent id stays in sync with `_set_active_subagent_count`
-        # instead of wiping the synthetic load set.
-        bash_module._mark_subagent_active("sub-live-1")
-        self.assertEqual(bash_module._active_subagent_count(), 5)
-        bash_module._mark_subagent_active("sub-live-2")
-        self.assertEqual(bash_module._active_subagent_count(), 6)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 4.0)
-        bash_module._mark_subagent_inactive("sub-live-1")
-        bash_module._sync_active_subagents((), settled_ids=("sub-live-2",), full_snapshot=False)
-        self.assertEqual(bash_module._active_subagent_count(), 4)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 10.0)
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=6)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 4.0)
 
-        bash_module._set_active_subagent_count(16)
-        self.assertEqual(bash_module._active_subagent_count(), 16)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 1.0)
-
-        # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
-        # degrades at ~1s instead of waiting 30s.
-        self._wire_notices()
-        handle = bash("sleep 2.5")
-        self.addCleanup(lambda: handle.kill(grace=0.1))
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        self.assertLess(snapshot.duration, 2.2)
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=16)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
+            # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
+            # degrades at ~1s instead of waiting 30s.
+            self._wire_notices()
+            handle = bash("sleep 2.5")
+            self.addCleanup(lambda: handle.kill(grace=0.1))
+            snapshot = await handle
+            self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+            self.assertLess(snapshot.duration, 2.2)
 
     async def test_active_background_concurrency_counts_persistent_handles_without_shutdown_kill(self):
-        bash_module._set_active_subagent_count(0)
-        self.addCleanup(bash_module._set_active_subagent_count, 0)
         class _FakePersistent:
             def __init__(self) -> None:
                 self._result = None
@@ -1686,17 +1679,21 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         with bash_module._live_lock:
             for handle in fake_persistent:
                 self.assertNotIn(handle, bash_module._live_handles)
-        self.assertGreaterEqual(bash_module._active_background_concurrency(), 16)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 1.0)
-        # Excluding one persistent handle lowers the count by 1.
-        self.assertEqual(
-            bash_module._active_background_concurrency(exclude=fake_persistent[0]),  # type: ignore[arg-type]
-            bash_module._active_background_concurrency() - 1,
-        )
-        # Finished persistent handles stop contributing.
-        for handle in fake_persistent:
-            handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
-        self.assertEqual(bash_module._effective_yield_after_seconds(), 30.0)
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
+        ):
+            total = await bash_module._active_background_concurrency()
+            self.assertGreaterEqual(total, 16)
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
+            # Excluding one persistent handle lowers the count by 1.
+            self.assertEqual(
+                await bash_module._active_background_concurrency(exclude=fake_persistent[0]),  # type: ignore[arg-type]
+                total - 1,
+            )
+            # Finished persistent handles stop contributing.
+            for handle in fake_persistent:
+                handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
 
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:

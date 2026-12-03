@@ -53,10 +53,18 @@ fn is_success(class: &str, meta: &Value) -> bool {
 }
 
 /// The items a delivered row shows, so its delivery consumes them (rule
-/// 3): every item of a row at or under the inline limit, in full; above
-/// it, each successful bash completion as one line (its result stays on
-/// the handle). Everything else is only counted and waits for a read.
-pub(crate) fn shown_items(batch: &[InboxMessage]) -> Vec<&InboxMessage> {
+/// 3): when `allow_inline` is true, every item of a row at or under the
+/// inline limit in full, and above it each successful bash completion as
+/// one line (its result stays on the handle). When `allow_inline` is false
+/// (swarm, burst, or explicit `mode: "pull"`), nothing is inlined and every
+/// item waits for `rlm.inbox.read()`.
+pub(crate) fn shown_items_for_route(
+    batch: &[InboxMessage],
+    allow_inline: bool,
+) -> Vec<&InboxMessage> {
+    if !allow_inline {
+        return Vec::new();
+    }
     batch
         .iter()
         .filter(|message| {
@@ -67,12 +75,16 @@ pub(crate) fn shown_items(batch: &[InboxMessage]) -> Vec<&InboxMessage> {
 
 /// Rule 3: the queued wake row for one batch, as `(preview, text)`: the
 /// summary line (counts by class and the `rlm.inbox.read()`
-/// instruction), and for one or two items their content (the message
-/// text plus a capped output tail). The model receives
-/// [`delivered_notice_text`] instead.
-pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
+/// instruction), and when `allow_inline` is true for one or two items their
+/// content (the message text plus a capped output tail). The model receives
+/// [`delivered_notice_text_for_route`] instead.
+pub(crate) fn notice_text_for_route(
+    batch: &[InboxMessage],
+    total_waiting: usize,
+    allow_inline: bool,
+) -> (String, String) {
     let (preview, summary) = arrival_notice(batch, total_waiting);
-    if batch.len() > INLINE_ITEM_LIMIT {
+    if !allow_inline || batch.len() > INLINE_ITEM_LIMIT {
         return (preview, summary);
     }
     let items = batch.iter().map(full_item).collect::<Vec<_>>().join("\n\n");
@@ -83,17 +95,25 @@ pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (Stri
     }
 }
 
+/// Convenience wrapper with `allow_inline = true`.
+pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
+    notice_text_for_route(batch, total_waiting, true)
+}
+
 /// The row text the model receives at delivery, after the delivery
-/// consumed the [`shown_items`]: the summary says how many are shown and
-/// counts only what still waits (naming `rlm.inbox.read()` only then),
-/// then the shown items, in full for a small row or one line each.
-pub(crate) fn delivered_notice_text(
+/// consumed the [`shown_items_for_route`]: the summary says how many are
+/// shown and counts only what still waits (naming `rlm.inbox.read()` only
+/// then), then the shown items, in full for a small row or one line each.
+/// When `allow_inline` is false (swarm/burst/pull mode), returns the
+/// compact summary-only pull row.
+pub(crate) fn delivered_notice_text_for_route(
     batch: &[InboxMessage],
     total_waiting: usize,
+    allow_inline: bool,
 ) -> (String, String) {
-    let shown = shown_items(batch);
+    let shown = shown_items_for_route(batch, allow_inline);
     if shown.is_empty() {
-        return notice_text(batch, total_waiting);
+        return notice_text_for_route(batch, total_waiting, allow_inline);
     }
     let Some((window, summary)) = arrival_summary(batch) else {
         return (String::new(), String::new());
@@ -128,6 +148,15 @@ pub(crate) fn delivered_notice_text(
             "<harness_notice kind=\"inbox\" time=\"{window} UTC\">{summary}; {marker} and marked read; total waiting: {total_waiting}.{read}\n\n{items}\n</harness_notice>"
         ),
     )
+}
+
+/// Convenience wrapper with `allow_inline = true`.
+#[cfg(test)]
+pub(crate) fn delivered_notice_text(
+    batch: &[InboxMessage],
+    total_waiting: usize,
+) -> (String, String) {
+    delivered_notice_text_for_route(batch, total_waiting, true)
 }
 
 /// If `text` is itself a closed `<harness_notice ...>...</harness_notice>`

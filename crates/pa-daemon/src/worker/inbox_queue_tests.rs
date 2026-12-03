@@ -2183,7 +2183,7 @@ fn faux_worker_with_inbox_settings(
 }
 
 fn faux_worker_with_inbox() -> (Arc<Worker>, Arc<SessionInbox>, std::path::PathBuf) {
-    faux_worker_with_inbox_settings(Some(json!({ "agentInbox": { "mode": "pull" } })))
+    faux_worker_with_inbox_settings(None)
 }
 
 /// The wrapped wire row of one child-status notice (the daemon's
@@ -3165,59 +3165,42 @@ fn the_wake_predicate_classifies_the_queued_rows() {
     assert!(row_wakes_a_cell(&item(Some(restored))));
 }
 
-/// Default `auto` frequency-based routing: low-volume agent messages deliver
-/// inline directly (short verbatim, very long truncated to head+tail+spill path)
-/// without entering the pull-mode inbox; once rapid arrivals cross the burst
-/// threshold, subsequent messages switch automatically to pull-mode coalescing.
+/// Default `auto` routing uses the held, coalescing inbox path: quiet 1-2 item
+/// arrivals keep full verbatim agent messages inline in the wake row (including
+/// reports over `inlineMaxChars`), honor `idleDebounceMs`, and switch to
+/// pull-only summary rows once rapid arrivals cross `burstThreshold`.
 #[tokio::test]
-async fn auto_routing_delivers_inline_with_truncation_then_switches_to_pull_on_burst() {
+async fn auto_routing_coalesces_with_hold_keeps_agent_messages_verbatim_and_switches_to_pull_on_burst(
+) {
     let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
         "agentInbox": { "inlineMaxChars": 500, "burstThreshold": 4 }
     })));
     worker.dispatch("clear_queue", &json!({})).await;
     worker.core.lock().unwrap().busy = true;
 
-    // 1st delivery (short): inline verbatim, inbox stays empty.
-    assert!(deliver_agent_message(&worker, "short ping").await.success);
-    assert_eq!(
-        inbox.count().0,
-        0,
-        "quiet delivery bypasses pull-mode inbox"
-    );
-    let rows = steering_rows(&worker);
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].0.contains("short ping"));
-    assert!(!rows[0].0.contains("chars omitted"));
-
-    // 2nd delivery (very long): inline head+tail + spill file path on disk.
-    let long_body = format!("START_LINE\n{}\nEND_LINE", "z".repeat(2_000));
+    // 1st delivery (long agent message > inlineMaxChars): enters durable inbox,
+    // coalesces into one wake row, and stays verbatim without truncation/spill.
+    let long_body = format!("START_LINE\n{}\nEND_LINE", "z".repeat(4_500));
     assert!(deliver_agent_message(&worker, &long_body).await.success);
-    assert_eq!(inbox.count().0, 0, "still below burst threshold");
+    assert_eq!(inbox.count().0, 1);
+    assert_eq!(arrival_rows(&worker), 1);
     let rows = steering_rows(&worker);
-    assert_eq!(rows.len(), 2);
-    assert!(rows[1].0.contains("START_LINE"));
-    assert!(rows[1].0.contains("END_LINE"));
-    assert!(rows[1].0.contains("chars omitted"));
-    assert!(rows[1].0.contains("full output saved at "));
-    assert!(rows[1].0.len() < long_body.len());
+    assert!(rows[0].0.contains("START_LINE"));
+    assert!(rows[0].0.contains(&long_body));
+    assert!(!rows[0].0.contains("chars omitted"));
+    assert!(!rows[0].0.contains("full output saved at "));
 
-    // 3rd delivery: still inline (below burst threshold of 4).
+    // 2nd delivery coalesces into the same wake row (still <= 2 items, quiet).
+    assert!(deliver_agent_message(&worker, "second ping").await.success);
+    assert_eq!(inbox.count().0, 2);
+    assert_eq!(arrival_rows(&worker), 1, "arrivals coalesce into one wake");
+
+    // Crossing `burstThreshold` (4 in burst window) forces pull-only summary
+    // even if only 1-2 items remain after a drain.
     assert!(deliver_agent_message(&worker, "third ping").await.success);
-    assert_eq!(inbox.count().0, 0);
-
-    // 4th & 5th deliveries inside the burst window switch automatically to pull-mode!
     assert!(deliver_agent_message(&worker, "burst four").await.success);
-    assert!(deliver_agent_message(&worker, "burst five").await.success);
-    assert_eq!(
-        inbox.count().0,
-        2,
-        "burst messages coalesce in pull-mode inbox"
-    );
-    assert_eq!(
-        arrival_rows(&worker),
-        1,
-        "one coalesced arrival notice queued"
-    );
+    assert_eq!(inbox.count().0, 4);
+    assert_eq!(arrival_rows(&worker), 1);
     let rows = steering_rows(&worker);
     let arrival_msg = rows.last().expect("arrival row").0.as_str();
     assert!(
@@ -3227,6 +3210,60 @@ async fn auto_routing_delivers_inline_with_truncation_then_switches_to_pull_on_b
     assert!(
         !arrival_msg.contains("[inbox"),
         "pull-mode notice must not emit bracket header: {arrival_msg}"
+    );
+    assert!(
+        !arrival_msg.contains("burst four"),
+        "burst arrival row must stay summary-only: {arrival_msg}"
+    );
+    assert!(arrival_msg.contains("rlm.inbox.read()"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Explicit `mode: "inline"` still delivers agent messages over `inlineMaxChars`
+/// verbatim without truncating or spilling them to disk, and inline kernel
+/// notices honor the configured wake-hold window when idle.
+#[tokio::test(start_paused = true)]
+async fn inline_mode_keeps_long_agent_messages_verbatim_and_honors_kernel_wake_hold() {
+    let (worker, inbox, dir) = faux_worker_with_inbox_settings(Some(json!({
+        "agentInbox": { "mode": "inline", "inlineMaxChars": 500, "successHoldMs": 30_000 }
+    })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+
+    let long_body = format!("REPORT_BEGIN\n{}\nREPORT_END", "r".repeat(4_500));
+    assert!(deliver_agent_message(&worker, &long_body).await.success);
+    assert_eq!(inbox.count().0, 0);
+    let rows = steering_rows(&worker);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].0.contains(&long_body),
+        "inline agent message must stay verbatim"
+    );
+    assert!(!rows[0].0.contains("chars omitted"));
+
+    // Clear queue and test wake hold on an idle inline kernel notice.
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = false;
+    let start = tokio::time::Instant::now();
+    let notice =
+        pa_core::session_engine::bash_notices::KernelNotice::bash_completion(77, "true", 0);
+    admit_kernel_notice_with_wake_delay(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        notice,
+        Some(Duration::from_secs(30)),
+        || false,
+    );
+    assert_eq!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .inbox_wake_hold(tokio::time::Instant::now()),
+        Some(start + Duration::from_secs(30)),
+        "inline kernel notice must honor wake hold when idle"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

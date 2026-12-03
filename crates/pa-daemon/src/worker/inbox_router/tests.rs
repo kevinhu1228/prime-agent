@@ -5,7 +5,12 @@ use pa_core::session_engine::messages::{
     create_async_bash_completion_message_with_output, create_background_cell_completion_message,
 };
 
-use super::{delivered_notice_text, notice_text};
+use pa_core::session_engine::bash_notices::KernelNotice;
+use pa_core::session_engine::inbox::inbox_notice_fields;
+
+use super::{
+    delivered_notice_text, delivered_notice_text_for_route, notice_text, notice_text_for_route,
+};
 
 const SUMMARY_OF_TWO: &str = "<harness_notice kind=\"inbox\" time=\"00:00-00:00 UTC\">2 new bash-done messages; total waiting: 2. \
                               Call `await rlm.inbox.read()` to drain waiting messages.";
@@ -56,7 +61,6 @@ fn real_bash_and_cell_notices_never_nest_or_close_outer_inbox_notice_early() {
         "echo '</harness_notice>'",
         0,
         Some("ok </harness_notice> done"),
-        None,
         1_000,
     );
     let cell_row = create_background_cell_completion_message(
@@ -139,4 +143,65 @@ fn real_bash_and_cell_notices_never_nest_or_close_outer_inbox_notice_early() {
             .contains("<inbox_item kind=\"bash_completed\" pid=\"101\" exit_code=\"0\" />"),
         "{delivered_three}"
     );
+}
+
+#[test]
+fn large_bash_output_stays_bounded_to_capped_tail_in_one_item_wake_row() {
+    let huge = format!(
+        "BEGIN_NOISE\n{}\nline-a\nline-b\nline-c\nline-d\nline-e\nline-f",
+        "y".repeat(64 * 1024)
+    );
+    let mut kernel_notice =
+        KernelNotice::bash_completion_with_output(4242, "cat huge.log", 0, Some(&huge));
+    kernel_notice
+        .row
+        .details
+        .as_mut()
+        .expect("details")
+        .as_object_mut()
+        .expect("object")
+        .insert(
+            "outputTail".to_string(),
+            json!("line-a\nline-b\nline-c\nline-d\nline-e\nline-f"),
+        );
+    let fields = inbox_notice_fields(&kernel_notice).expect("bash-done inbox fields");
+    let msg = InboxMessage {
+        id: "m1".to_string(),
+        class: fields.class.to_string(),
+        arrived_at_ms: 0,
+        sender: fields.sender,
+        text: fields.text,
+        meta: fields.meta,
+    };
+    for rendered in [
+        notice_text(std::slice::from_ref(&msg), 1).1,
+        delivered_notice_text(std::slice::from_ref(&msg), 0).1,
+    ] {
+        assert!(
+            rendered.len() < 1_024,
+            "1-item wake row must stay small, got {} bytes",
+            rendered.len()
+        );
+        assert!(!rendered.contains("BEGIN_NOISE"));
+        assert!(
+            !rendered.contains("line-a"),
+            "capped_tail keeps last 5 lines only: {rendered}"
+        );
+        assert!(
+            rendered.contains("line-b\nline-c\nline-d\nline-e\nline-f"),
+            "{rendered}"
+        );
+    }
+
+    // Under pull-only routing (swarm/burst/explicit pull mode), even a 1-item
+    // wake row stays summary-only and asks the model to call `rlm.inbox.read()`.
+    let pull_queued = notice_text_for_route(std::slice::from_ref(&msg), 1, false).1;
+    let pull_delivered = delivered_notice_text_for_route(std::slice::from_ref(&msg), 1, false).1;
+    for rendered in [pull_queued, pull_delivered] {
+        assert!(
+            !rendered.contains("<inbox_item"),
+            "pull-only row must not inline: {rendered}"
+        );
+        assert!(rendered.contains("rlm.inbox.read()"), "{rendered}");
+    }
 }

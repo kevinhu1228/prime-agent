@@ -142,8 +142,11 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
     let mut meta = notice.row.details.clone().unwrap_or(Value::Null);
     // The bash event's exit class rides beside the raw code: the handle
     // identity (pid + command) plus one word a targeted read can act on
-    // without decoding the code.
-    if class == INBOX_CLASS_BASH_DONE && meta.is_object() {
+    // without decoding the code. Also keep full command output (up to 128 KiB)
+    // out of the inbox message text: the durable inbox journal and pull wake
+    // rows carry only the header plus `meta.outputTail` (full output stays on
+    // `handle.output()`).
+    let text = if class == INBOX_CLASS_BASH_DONE && meta.is_object() {
         if let Some(exit_class) = meta.get("exitCode").and_then(Value::as_i64).map(|code| {
             if code == 0 {
                 "success"
@@ -153,7 +156,23 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
         }) {
             meta["exitClass"] = json!(exit_class);
         }
-    }
+        match (
+            meta.get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok()),
+            meta.get("command").and_then(Value::as_str),
+            meta.get("exitCode").and_then(Value::as_i64),
+        ) {
+            (Some(pid), Some(command), Some(exit_code)) => {
+                super::messages::create_async_bash_completion_message(pid, command, exit_code, 0)
+                    .content
+                    .text()
+            }
+            _ => text,
+        }
+    } else {
+        text
+    };
     let sender = match class {
         INBOX_CLASS_BASH_DONE => meta.get("command").and_then(Value::as_str),
         INBOX_CLASS_FACTORY_PROGRESS => meta.get("runId").and_then(Value::as_str),
@@ -843,6 +862,55 @@ pub struct InboxRouter {
 }
 
 impl InboxRouter {
+    /// Record one arrival timestamp in the sliding burst window and return the
+    /// number of arrivals observed within `burst_window_ms`.
+    pub fn record_arrival(&self, now_ms: u64, burst_window_ms: u64) -> usize {
+        let mut window = self
+            .recent_arrivals_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_ms.saturating_sub(burst_window_ms);
+        while window.front().is_some_and(|&ts| ts < cutoff) {
+            window.pop_front();
+        }
+        window.push_back(now_ms);
+        window.len()
+    }
+
+    /// Whether an inbox wake row may show 1-2 items inline at `now_ms` without
+    /// modifying the sliding window: returns `false` under explicit `pull`
+    /// mode, large swarms (`>= swarm_agent_threshold`), or arrival bursts
+    /// (`>= burst_threshold` in `burst_window_ms`).
+    #[must_use]
+    pub fn allow_inline(
+        &self,
+        now_ms: u64,
+        active_agents: usize,
+        config: &InboxRoutingConfig,
+    ) -> bool {
+        if !config.enabled || config.mode == crate::settings::types::AgentInboxMode::Inline {
+            return true;
+        }
+        if config.mode == crate::settings::types::AgentInboxMode::Pull {
+            return false;
+        }
+        if active_agents >= config.swarm_agent_threshold {
+            return false;
+        }
+        let recent_count = {
+            let mut window = self
+                .recent_arrivals_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cutoff = now_ms.saturating_sub(config.burst_window_ms);
+            while window.front().is_some_and(|&ts| ts < cutoff) {
+                window.pop_front();
+            }
+            window.len()
+        };
+        recent_count < config.burst_threshold.max(1)
+    }
+
     /// Decide whether a notice arriving at `now_ms` should deliver inline or
     /// route into the pull-mode inbox.
     #[must_use]
@@ -853,18 +921,7 @@ impl InboxRouter {
         pending_inbox_count: usize,
         config: &InboxRoutingConfig,
     ) -> InboxDeliveryRoute {
-        let recent_count = {
-            let mut window = self
-                .recent_arrivals_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cutoff = now_ms.saturating_sub(config.burst_window_ms);
-            while window.front().is_some_and(|&ts| ts < cutoff) {
-                window.pop_front();
-            }
-            window.push_back(now_ms);
-            window.len()
-        };
+        let recent_count = self.record_arrival(now_ms, config.burst_window_ms);
         if !config.enabled || config.mode == crate::settings::types::AgentInboxMode::Inline {
             return InboxDeliveryRoute::Inline;
         }
@@ -2580,5 +2637,32 @@ mod tests {
             2,
             "every successful read ran the drain hook; the refused one did not"
         );
+    }
+
+    #[test]
+    fn inbox_notice_fields_omits_large_bash_output_and_keeps_output_tail() {
+        let large_output = format!("HEAD_NOISE\n{}\nTAIL_MARKER", "x".repeat(64 * 1024));
+        let mut notice =
+            KernelNotice::bash_completion_with_output(999, "printf big", 0, Some(&large_output));
+        notice
+            .row
+            .details
+            .as_mut()
+            .expect("details")
+            .as_object_mut()
+            .expect("object")
+            .insert("outputTail".to_string(), json!("TAIL_MARKER"));
+
+        let fields = inbox_notice_fields(&notice).expect("bash-done routes to inbox");
+        assert!(
+            fields.text.len() < 512,
+            "inbox notice text must not embed 64 KiB command output: {} bytes",
+            fields.text.len()
+        );
+        assert!(!fields.text.contains("HEAD_NOISE"));
+        assert!(fields
+            .text
+            .contains("kind=\"bash_completed\" pid=\"999\" exit_code=\"0\""));
+        assert_eq!(fields.meta["outputTail"], json!("TAIL_MARKER"));
     }
 }

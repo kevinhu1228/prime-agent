@@ -21,7 +21,7 @@ use pa_core::cron::{
 };
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
-use crate::worker::{admit_inbox_notice_locked, Lane, QueuedItem, SessionCore, Worker};
+use crate::worker::{Lane, QueuedItem, SessionCore, Worker};
 
 /// How long a fire waits for its turn to settle before answering the scheduler with a skip (a stuck
 /// turn must not pin the dispatch lane forever).
@@ -124,14 +124,16 @@ impl QueueHooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         let engine = seam.engine.upgrade()?;
-        let (route, routing_cfg) = crate::agent_inbox::route_notice(&engine, &seam.agent_dir);
-        if route != pa_core::session_engine::inbox::InboxDeliveryRoute::Pull {
+        let (use_inbox_store, routing_cfg) =
+            crate::agent_inbox::should_use_inbox_store(&engine, &seam.agent_dir);
+        if !use_inbox_store {
             return Some(RoutedFire::Inline {
                 truncate: routing_cfg.enabled,
                 inline_max_chars: routing_cfg.inline_max_chars,
                 spill_dir: engine.inline_notice_spill_dir(),
             });
         }
+        let allow_inline = crate::agent_inbox::record_arrival_allow_inline(&engine);
         let inbox = engine.inbox()?;
         let closed_engine = Arc::clone(&engine);
         let closed = move || closed_engine.session_is_closed();
@@ -189,12 +191,13 @@ impl QueueHooks {
                 Lane::Steering
             };
             // A fired heartbeat is a scheduled turn: it wakes at once.
-            admit_inbox_notice_locked(
+            crate::worker::admit_inbox_notice_locked_with_route(
                 &mut core,
                 &inbox,
                 &seam.arrivals,
                 fields,
                 std::time::Duration::ZERO,
+                allow_inline,
                 lane,
                 closed,
                 Some(engine.as_ref()),

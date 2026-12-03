@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
@@ -69,14 +69,10 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
 # or subagents down to 1-10 seconds. Explicit config overrides (`bashAwaitTimeoutMs`
 # via PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS) always take precedence.
 _completion_notices_wired = False
-_DEFAULT_YIELD_AFTER_SECONDS = 30.0
-_YIELD_AFTER_SECONDS = _DEFAULT_YIELD_AFTER_SECONDS
+_YIELD_AFTER_SECONDS = 30.0
 _BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
-_BASH_AWAIT_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_S"
 _COMPLETION_NOTICE_OUTPUT_WIRE_CAP = 128 * 1024
-_yield_override_seconds: float | None = None
-_active_subagent_ids: set[str] = set()
-_active_subagent_lock = threading.Lock()
+_ACTIVE_SUBAGENT_QUERY_TIMEOUT_S = 0.1
 
 
 def _set_completion_notices_wired(wired: bool) -> None:
@@ -90,61 +86,8 @@ def _set_completion_notices_wired(wired: bool) -> None:
     _completion_notices_wired = wired
 
 
-def _set_yield_override_seconds(seconds: float | None) -> None:
-    """Set or clear an explicit override for the bounded bash await window."""
-    global _yield_override_seconds
-    if seconds is None:
-        _yield_override_seconds = None
-        return
-    if seconds <= 0:
-        raise ValueError("yield override seconds must be positive")
-    _yield_override_seconds = float(seconds)
-
-
-def _active_subagent_count() -> int:
-    """Return the current number of tracked active child subagents."""
-    with _active_subagent_lock:
-        return len(_active_subagent_ids)
-
-
-def _set_active_subagent_count(count: int) -> None:
-    """Set tracked active subagents to `count` synthetic ids (for tests and load simulation)."""
-    target = max(0, int(count))
-    with _active_subagent_lock:
-        _active_subagent_ids.clear()
-        _active_subagent_ids.update(f"__synthetic_subagent_{i}" for i in range(target))
-
-
-def _mark_subagent_active(child_id: str) -> None:
-    """Track a spawned or running direct child subagent by id."""
-    with _active_subagent_lock:
-        _active_subagent_ids.add(child_id)
-
-
-def _mark_subagent_inactive(child_id: str) -> None:
-    """Stop tracking a settled or deleted direct child subagent by id."""
-    with _active_subagent_lock:
-        _active_subagent_ids.discard(child_id)
-
-
-def _sync_active_subagents(
-    active_ids: Iterable[str],
-    *,
-    settled_ids: Iterable[str] = (),
-    full_snapshot: bool = False,
-) -> None:
-    """Reconcile tracked active subagent ids from a full or targeted snapshot."""
-    with _active_subagent_lock:
-        if full_snapshot:
-            _active_subagent_ids.clear()
-            _active_subagent_ids.update(active_ids)
-        else:
-            _active_subagent_ids.update(active_ids)
-            _active_subagent_ids.difference_update(settled_ids)
-
-
-def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
-    """Count active concurrent work (other running bash/persistent handles + active subagents)."""
+def _other_running_bash_count(exclude: "BashHandle | None" = None) -> int:
+    """Count other running bash/persistent handles."""
     with _live_lock:
         running_ids = {
             id(handle) for handle in _live_handles if handle is not exclude and handle._result is None
@@ -152,30 +95,42 @@ def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
         for handle in _activity_handles.values():
             if handle is not exclude and handle._result is None:
                 running_ids.add(id(handle))
-        other_running_bash = len(running_ids)
-    with _active_subagent_lock:
-        subagents = len(_active_subagent_ids)
+        return len(running_ids)
+
+
+async def _query_host_active_subagent_count() -> int:
+    """Ask the host for its authoritative count of active direct subagents."""
+    from . import host_request as _host_request
+    from . import repl as _repl
+
+    if _repl._loop is None or _repl._host_closed:
+        return 0
+    try:
+        reply = await asyncio.wait_for(
+            _host_request("rlm.active_subagent_count"),
+            timeout=_ACTIVE_SUBAGENT_QUERY_TIMEOUT_S,
+        )
+    except Exception:
+        return 0
+    count = reply.get("count") if isinstance(reply, dict) else None
+    return int(count) if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+
+
+async def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
+    """Count active concurrent work (other running bash/persistent handles + active subagents)."""
+    other_running_bash = _other_running_bash_count(exclude=exclude)
+    subagents = await _query_host_active_subagent_count()
     return other_running_bash + subagents
 
 
 def _configured_yield_override_seconds() -> float | None:
-    """Return an explicit positive timeout override from code or environment."""
-    if _yield_override_seconds is not None and _yield_override_seconds > 0:
-        return _yield_override_seconds
+    """Return an explicit positive timeout override from PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS."""
     raw_ms = os.environ.get(_BASH_AWAIT_TIMEOUT_MS_ENV, "").strip()
     if raw_ms:
         try:
             ms = float(raw_ms)
             if ms > 0:
                 return ms / 1000.0
-        except ValueError:
-            pass
-    raw_s = os.environ.get(_BASH_AWAIT_TIMEOUT_S_ENV, "").strip()
-    if raw_s:
-        try:
-            secs = float(raw_s)
-            if secs > 0:
-                return secs
         except ValueError:
             pass
     return None
@@ -211,12 +166,14 @@ def _compute_yield_after_seconds(
     return min(base, 1.0)
 
 
-def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) -> float:
+async def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) -> float:
     """Resolve the active bounded-await timeout for this `await bash()` call."""
+    override = _configured_yield_override_seconds()
+    if override is not None:
+        return override
     return _compute_yield_after_seconds(
-        _active_background_concurrency(exclude=exclude),
+        await _active_background_concurrency(exclude=exclude),
         base_seconds=_YIELD_AFTER_SECONDS,
-        override_seconds=_configured_yield_override_seconds(),
     )
 
 
@@ -1268,7 +1225,11 @@ class BashHandle:
         except RuntimeError:
             current_task = None
         creating_cell_waited = _creating_cell_waits_for(self._creating_cell_task, current_task)
-        bound = _effective_yield_after_seconds(exclude=self) if _completion_notices_wired else None
+        bound = (
+            (yield from _effective_yield_after_seconds(exclude=self).__await__())
+            if _completion_notices_wired and self._result is None
+            else None
+        )
         owned = not self._released
         wait = self._wait_owned() if owned else self._wait()
         self._released = True
